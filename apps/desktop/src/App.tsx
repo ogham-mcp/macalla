@@ -2976,7 +2976,7 @@ function AboutView({
       </button>
       <section className="card">
         <h2>Macalla</h2>
-        <p>{info ? `Version ${info.version}. ${info.licence} licence.` : "Loading…"}</p>
+        <p>{info ? `Version ${info.version} (${info.commit}). ${info.licence} licence.` : "Loading…"}</p>
         <p>Local-first dictation. Nothing leaves this machine unless you turn it on.</p>
         {info?.links.map((link) => (
           <p key={link.id}>
@@ -4135,16 +4135,22 @@ function TranslationCard({
       .catch((e: unknown) => setError(String(e)));
   }, []);
 
-  // The languages to offer, by name, without the one translated from.
+  // The languages to offer, without the one translated from in any region:
+  // first those the system prefers, in its order (Rust matches them), then
+  // the rest by name.
   const languages = useMemo(() => {
     if (!options) {
       return [];
     }
-    const from = options.source.split("-")[0];
-    return options.languages
-      .filter((code) => code !== options.source && code !== from)
+    const base = (code: string) => code.split("-")[0].toLowerCase();
+    const from = base(options.source);
+    const offered = options.languages.filter((code) => base(code) !== from);
+    const first = options.preferred.filter((code) => offered.includes(code));
+    const rest = offered
+      .filter((code) => !first.includes(code))
       .map((code) => ({ code, name: languageName(code) }))
       .sort((a, b) => a.name.localeCompare(b.name));
+    return [...first.map((code) => ({ code, name: languageName(code) })), ...rest];
   }, [options]);
   const chosen = target ?? languages[0]?.code ?? null;
 

@@ -364,7 +364,8 @@ jobs:
   # checked on stable while its name said 1.88 (the log says "overridden by
   # rust-toolchain.toml"). Found 2026-10-01, when Tauri 2.12, which declares
   # 1.90, passed it. RUSTUP_TOOLCHAIN outranks the file, so the step sets it.
-  # The floor moved to 1.90 at the same time, for Tauri 2.12.
+  # The floor moved to 1.90 at the same time, for Tauri 2.12, and to 1.100,
+  # the current stable, on 2026-12-02 with Tauri 2.13 (whose plugins need 1.94).
   #
   # The version is written here as well as in Cargo.toml on purpose. Raising
   # the floor should be a deliberate edit in two places, and if someone raises
@@ -375,7 +376,7 @@ jobs:
   # raise the real floor unnoticed. check, not build: this asks "does it still
   # compile on the floor", and the stable jobs above are what run the tests.
   msrv:
-    name: msrv (1.90)
+    name: msrv (1.100)
     runs-on: [self-hosted, Linux, macalla]
     if: github.event_name != 'workflow_dispatch'
     steps:
@@ -390,13 +391,13 @@ jobs:
           cmake --version | head -1
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
-          toolchain: "1.90"
+          toolchain: "1.100"
       - uses: Swatinem/rust-cache@v2.9.3
       - name: cargo check --workspace on the declared minimum
         env:
-          RUSTUP_TOOLCHAIN: "1.90"
+          RUSTUP_TOOLCHAIN: "1.100"
         run: |
-          rustc --version | grep -q '^rustc 1\.90\.' || { echo "::error::expected rustc 1.90, got $(rustc --version)"; exit 1; }
+          rustc --version | grep -q '^rustc 1\.100\.' || { echo "::error::expected rustc 1.100, got $(rustc --version)"; exit 1; }
           cargo check --workspace --all-targets
 
   # RustSec advisories against the lockfile. Separate job so a security finding

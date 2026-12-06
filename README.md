@@ -19,7 +19,7 @@ This first release is for Macs with Apple silicon, the M1 chip or newer, on
 macOS 26 or 27, the two versions it has been tested on. It does not open on
 earlier versions of macOS. Not sure what your Mac has? Open the Apple menu and
 choose **About This Mac**: it names the chip and the macOS version.
-Windows and Linux are on their way.
+Windows is in beta. Linux is on its way.
 
 1. **Download** `Macalla_0.1.0_aarch64.dmg`, about 8 MB, from the
    [releases page](https://github.com/ogham-mcp/macalla/releases) or from
@@ -61,8 +61,9 @@ ticked, quit Macalla from its menu bar icon and open it again.
 2. Hold **Right Option** (the default; change it on the Shortcut card) and speak.
 3. Let go. The text is pasted where the cursor is.
 
-To throw a dictation away before it is pasted, click the **×** on the overlay
-at the bottom of the screen. Nothing is pasted and nothing is kept.
+To throw a dictation away before it is pasted, press **Esc** twice in a row,
+or click the **×** on the overlay at the bottom of the screen. Nothing is
+pasted and nothing is kept.
 
 Afterwards Macalla waits in the menu bar. Its icon starts and stops a
 dictation, picks a microphone, and opens settings and History. To have it
@@ -73,6 +74,25 @@ start when you log in, turn on **Open Macalla when you log in** on the
 Enhancement, History, and transcribing files and meetings. If something looks
 wrong, [Known behaviours](docs/known-behaviours.md) lists what you may notice,
 why it happens and what to do.
+
+### Windows
+
+The Windows version is a beta. It has been tested on one PC: Windows 10 Pro
+on an AMD Ryzen 5 1600. It needs 64-bit Windows 10 or 11. Nobody has tried
+it on Windows 11 yet.
+
+1. **Download** `Macalla_0.2.6_x64-setup.exe`, about 7 MB, from the
+   [releases page](https://github.com/ogham-mcp/macalla/releases).
+2. **Open the file.** The installer is not signed yet, so Windows shows
+   "Windows protected your PC". Choose **More info**, then **Run anyway**.
+3. **Follow the installer.** It installs for your account only and does not
+   ask for an administrator password. If Macalla is already running, the
+   installer offers to close it first.
+4. **Open Macalla** from the Start menu. The first time, it downloads its
+   speech model, Parakeet, about 740 MB.
+
+Hold Right Ctrl, speak, and let go. To use another key, open Macalla's
+settings and change it on the Shortcut card.
 
 ## Why another dictation app
 
@@ -155,8 +175,9 @@ toward everyday ones — and each mishears what the other gets right. Read
 | Files page in the app: transcribe a recording or open a transcript, tidy it, summarise it | done |
 | Recording a live meeting in the app | done |
 | A signed, notarised download for Apple silicon Macs | done |
-| Global shortcut on Linux and Windows | not yet |
-| A download for Windows and Linux | not yet |
+| Global shortcut on Windows | beta |
+| A download for Windows | beta |
+| Global shortcut and a download for Linux | not yet |
 
 Measured findings so far are in [`docs/benchmarks.md`](docs/benchmarks.md),
 including one where the first measurement was wrong and why. Numbers there
@@ -209,8 +230,7 @@ and what to do.
 
 Not built yet:
 
-- No download for Windows or Linux, and no global shortcut there: build from
-  source.
+- No download for Linux, and no global shortcut there: build from source.
 
 ## Design
 

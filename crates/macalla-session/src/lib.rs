@@ -30,6 +30,9 @@ use macalla_engines::registry;
 use macalla_platform::audio::Capture;
 use macalla_platform::paste::Inserted;
 use macalla_platform::secrets::{SecretStore, SystemSecrets};
+// Depended on only so the `translate-apple` feature can reach it (see
+// Cargo.toml); no code here names it, and this says the dependency is meant.
+use macalla_translators as _;
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -1529,8 +1532,11 @@ impl Session {
         }
         match Capture::open(self.device_to_open(), RING_SECONDS) {
             Ok(capture) => self.armed = Some(capture),
+            // At info, not debug: on Windows this is the only line in a
+            // user's log that says the microphone could not be readied, and
+            // what Windows said about it.
             Err(e) => {
-                tracing::debug!(error = %e, "could not arm the microphone; will open on demand")
+                tracing::info!(error = %e, "could not arm the microphone; will open on demand")
             }
         }
     }
@@ -1576,13 +1582,15 @@ impl Session {
         };
         let default_now = macalla_platform::audio::default_input_device_name().ok();
         let wanted = wanted_device(chosen, connected, default_now.as_deref());
-        if !needs_rearm(self.device_name(), wanted) {
+        let lost = self.armed.as_ref().is_some_and(Capture::is_lost);
+        if !needs_rearm(self.device_name(), lost, wanted) {
             return false;
         }
         tracing::info!(
             from = self.device_name().unwrap_or("none"),
             to = wanted.unwrap_or("none"),
-            "the input device to use moved; re-arming"
+            lost,
+            "the input device to use moved or was lost; re-arming"
         );
         self.armed = None;
         self.arm();
@@ -1662,9 +1670,23 @@ impl Session {
         if let Some(reason) = &self.preview_error {
             return Err(Error::NoPreviewEngine(reason.to_string()));
         }
-        let capture = match self.armed.take() {
+        // A stream whose device went away since it was armed cannot start.
+        // The idle check drops it within a couple of seconds; a press inside
+        // that window must not fail on it either.
+        let armed = self.armed.take().filter(|capture| {
+            let lost = capture.is_lost();
+            if lost {
+                tracing::info!(
+                    device = capture.device_name(),
+                    "the armed microphone was lost; opening it again"
+                );
+            }
+            !lost
+        });
+        let capture = match armed {
             Some(capture) => capture,
-            // Arming failed or was never done. Pay for it now.
+            // Arming failed, was never done, or the device was lost. Pay for
+            // it now.
             None => Capture::open(self.device_to_open(), RING_SECONDS)?,
         };
         self.dictate_from(capture, stop, cancel, on_progress)
@@ -2986,8 +3008,15 @@ fn wanted_device<'a>(
 }
 
 /// Whether the armed microphone should be dropped and armed again on
-/// `wanted`. `armed` is what is held now.
-fn needs_rearm(armed: Option<&str>, wanted: Option<&str>) -> bool {
+/// `wanted`. `armed` is what is held now, and `lost` whether its device went
+/// away under it.
+fn needs_rearm(armed: Option<&str>, lost: bool, wanted: Option<&str>) -> bool {
+    if armed.is_some() && lost {
+        // Dead whatever its name: the same USB microphone plugged back in
+        // needs a new stream, and with nothing to move to the dead one still
+        // goes, so the next press opens the device fresh.
+        return true;
+    }
     match (armed, wanted) {
         // Nothing to move to; keep what there is, or keep waiting.
         (_, None) => false,
@@ -3173,20 +3202,35 @@ mod tests {
     }
 
     #[test]
+    fn an_armed_microphone_whose_device_was_lost_is_dropped_even_under_the_same_name() {
+        // A USB microphone unplugged and plugged back comes back under the
+        // same name, but the stream armed on it before died with it. Seen on
+        // Windows: the first press after the replug failed with "Stream
+        // command channel closed" and the overlay flashed.
+        let usb = Some("Vocaster One USB");
+        assert!(needs_rearm(usb, true, usb));
+        // Unplugged and nothing else to listen through: drop the dead stream
+        // anyway, so the next press opens the device fresh.
+        assert!(needs_rearm(usb, true, None));
+        // Alive and on the right device: leave it alone.
+        assert!(!needs_rearm(usb, false, usb));
+    }
+
+    #[test]
     fn the_armed_microphone_follows_the_default_when_no_device_was_chosen() {
         let pods = Some("AirPods Pro");
         let mac = Some("MacBook Pro Microphone");
         assert_eq!(wanted_device(None, false, mac), mac);
         // The headset came off: the default moved, so re-arm.
-        assert!(needs_rearm(pods, mac));
+        assert!(needs_rearm(pods, false, mac));
         // Still on the same device: leave the armed stream alone.
-        assert!(!needs_rearm(pods, pods));
+        assert!(!needs_rearm(pods, false, pods));
         // Arming failed at launch and a device is there now.
-        assert!(needs_rearm(None, mac));
+        assert!(needs_rearm(None, false, mac));
         // No default at all: nothing to move to.
         assert_eq!(wanted_device(None, false, None), None);
-        assert!(!needs_rearm(pods, None));
-        assert!(!needs_rearm(None, None));
+        assert!(!needs_rearm(pods, false, None));
+        assert!(!needs_rearm(None, false, None));
     }
 
     #[test]
@@ -3195,13 +3239,13 @@ mod tests {
         let mac = Some("MacBook Pro Microphone");
         // Connected: chosen means chosen, whatever the default is.
         assert_eq!(wanted_device(usb, true, mac), usb);
-        assert!(!needs_rearm(usb, wanted_device(usb, true, mac)));
+        assert!(!needs_rearm(usb, false, wanted_device(usb, true, mac)));
         // Unplugged: dictation carries on through the default.
         assert_eq!(wanted_device(usb, false, mac), mac);
-        assert!(needs_rearm(usb, wanted_device(usb, false, mac)));
-        assert!(!needs_rearm(mac, wanted_device(usb, false, mac)));
+        assert!(needs_rearm(usb, false, wanted_device(usb, false, mac)));
+        assert!(!needs_rearm(mac, false, wanted_device(usb, false, mac)));
         // Plugged back in: taken back from the default.
-        assert!(needs_rearm(mac, wanted_device(usb, true, mac)));
+        assert!(needs_rearm(mac, false, wanted_device(usb, true, mac)));
         // Neither the chosen device nor any default: nothing to move to.
         assert_eq!(wanted_device(usb, false, None), None);
     }
@@ -5758,6 +5802,105 @@ mod tests {
         );
     }
 
+    /// Keeps every event at info or above, as `name=value` pairs, on the
+    /// thread it is the default for: what a tester's default log would show.
+    struct InfoLog(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl tracing::Subscriber for InfoLog {
+        fn register_callsite(
+            &self,
+            _: &'static tracing::Metadata<'static>,
+        ) -> tracing::subscriber::Interest {
+            // Asked again at each event: other tests' threads have no
+            // subscriber, and their answer must not be cached for this one.
+            tracing::subscriber::Interest::sometimes()
+        }
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            *metadata.level() <= tracing::Level::INFO
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct Line(String);
+            impl tracing::field::Visit for Line {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    self.0.push_str(&format!("{}={value:?} ", field.name()));
+                }
+            }
+            let mut line = Line(String::new());
+            event.record(&mut line);
+            self.0.lock().unwrap().push(line.0);
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// The default log's lines while `run` runs on this thread.
+    fn info_log_of(run: impl FnOnce()) -> Vec<String> {
+        let lines = std::sync::Arc::default();
+        tracing::subscriber::with_default(InfoLog(std::sync::Arc::clone(&lines)), run);
+        let lines = lines.lock().unwrap().clone();
+        lines
+    }
+
+    const WITHOUT_ENHANCEMENT: &str = "paste did not get all of Enhancement";
+
+    #[test]
+    fn paste_without_all_of_enhancement_says_why_in_the_default_log() {
+        let log = info_log_of(|| {
+            let (fake, _) = FakeCleanup::new(|_, _| Ok("Kubectl ran.".into()), |_| SLOW);
+            let s = cleaning(
+                Lines {
+                    during: vec![],
+                    at_release: vec!["kubectl ran"],
+                },
+                fake,
+            );
+            let d = dictate_for(&s, 2);
+            assert_eq!(d.enhancement, Some(EnhancementOutcome::OutOfTime));
+        });
+        let said: Vec<&String> = log
+            .iter()
+            .filter(|l| l.contains(WITHOUT_ENHANCEMENT))
+            .collect();
+        assert_eq!(said.len(), 1, "{log:?}");
+        for field in [
+            "enhancement=OutOfTime",
+            "since_release_ms=",
+            "wait_ms=",
+            "tier1_ms=",
+        ] {
+            assert!(said[0].contains(field), "{field} in {}", said[0]);
+        }
+    }
+
+    #[test]
+    fn enhancement_that_answers_in_time_stays_out_of_the_default_log() {
+        let log = info_log_of(|| {
+            let (fake, _) = FakeCleanup::new(|_, _| Ok("Kubectl ran.".into()), at_once);
+            let s = cleaning(
+                Lines {
+                    during: vec!["kubectl ran"],
+                    at_release: vec![],
+                },
+                fake,
+            );
+            let d = dictate_for(&s, 4);
+            assert_eq!(d.enhancement, Some(EnhancementOutcome::Applied));
+        });
+        assert!(
+            !log.iter().any(|l| l.contains(WITHOUT_ENHANCEMENT)),
+            "{log:?}"
+        );
+    }
+
     #[test]
     fn cleanup_past_the_budget_pastes_tier_0_and_the_cleaned_text_arrives_later() {
         let (fake, requests) = FakeCleanup::new(|_, _| Ok("Kubectl ran.".into()), |_| SLOW);
@@ -7066,6 +7209,10 @@ mod tests {
             |_, text| Ok(format!("{text},")),
             |_| Duration::from_millis(800),
         );
+        // The first dictation's segment in flight is held until the second
+        // dictation has started cleanup of its own, so the first one's queued
+        // segments cannot start first however busy the machine is.
+        let (fake, go) = fake.gated(|call| call == 0);
         let s = cleaning(
             Lines {
                 during: vec![],
@@ -7078,6 +7225,7 @@ mod tests {
         // Not waited for yet. The next dictation starts cleanup of its own.
         let mut second = dictate_for(&s, 2);
         drop(second.late_cleanup.take().expect("out at the budget too"));
+        go.send(()).unwrap();
         let done = first_late.wait();
         assert_eq!(
             done.document.to_plain(),

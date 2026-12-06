@@ -148,6 +148,9 @@ impl Listener {
     /// listener reports the failure through the channel rather than silently
     /// never firing.
     pub fn start(shortcut: Shortcut, mode: Mode) -> Self {
+        // Follow the window in front from now on, so a dictation started
+        // from the tray pastes where the person was (`focus_windows`).
+        crate::focus_windows::watch();
         let (tx, events) = mpsc::channel();
         let shared = Arc::new(Mutex::new(Recogniser::new(shortcut, mode)));
         let recogniser = shared.clone();

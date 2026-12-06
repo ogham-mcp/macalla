@@ -40,7 +40,7 @@ pub fn init() {
                         .with_writer(Mutex::new(f)),
                 )
                 .init();
-            tracing::info!(path = %path.display(), version = env!("CARGO_PKG_VERSION"), "log file");
+            tracing::info!(path = %path.display(), version = env!("CARGO_PKG_VERSION"), commit = env!("MACALLA_COMMIT"), "log file");
         }
         None => {
             tracing_subscriber::registry()

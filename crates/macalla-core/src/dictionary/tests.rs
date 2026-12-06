@@ -445,12 +445,23 @@ fn realistic_500() -> Dictionary {
     Dictionary::new(&file)
 }
 
+/// The time one call takes, from the fastest of ten batches of twenty.
+///
+/// The fastest batch, not the mean of all 200 calls: on a shared machine a
+/// batch the scheduler preempted measures the machine, not the code, and the
+/// mean of a loaded run failed honest code in CI. Preemption only ever adds
+/// time, so the fastest batch is the closest to what the code itself takes.
 fn per_call(d: &Dictionary, sentence: &str) -> std::time::Duration {
-    let start = std::time::Instant::now();
-    for _ in 0..200 {
-        let _ = d.correct(sentence);
-    }
-    start.elapsed() / 200
+    (0..10)
+        .map(|_| {
+            let start = std::time::Instant::now();
+            for _ in 0..20 {
+                let _ = d.correct(sentence);
+            }
+            start.elapsed() / 20
+        })
+        .min()
+        .expect("ten batches")
 }
 
 /// The 1 ms budget applies to the shipped build. An unoptimised Levenshtein is

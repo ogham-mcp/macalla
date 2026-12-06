@@ -589,11 +589,27 @@ impl Assembly {
             }
         };
         if let Some(enhancement) = waited.enhancement {
-            tracing::debug!(
-                enhancement = ?enhancement,
-                tier1_ms = ?waited.tier1_ms,
-                "the wait for Enhancement ended"
-            );
+            // Applied stays at debug, beside the latency breakdown. Anything
+            // else goes to the default log, so a tester's log says whether
+            // paste ran out of time, the provider failed, or Enhancement was
+            // skipped, and how long after release that was.
+            let since_release_ms = crate::millis_since(from).round() as u64;
+            if enhancement == EnhancementOutcome::Applied {
+                tracing::debug!(
+                    enhancement = ?enhancement,
+                    tier1_ms = ?waited.tier1_ms,
+                    since_release_ms,
+                    "the wait for Enhancement ended"
+                );
+            } else {
+                tracing::info!(
+                    enhancement = ?enhancement,
+                    tier1_ms = ?waited.tier1_ms,
+                    since_release_ms,
+                    wait_ms = wait.cap.as_millis() as u64,
+                    "paste did not get all of Enhancement; text that had not come back keeps its Tier 0 form"
+                );
+            }
         }
         Assembled {
             document,

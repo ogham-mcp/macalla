@@ -34,8 +34,12 @@ mod words;
 const SUMMARISE_COMMAND: &str = "summarise";
 const SUMMARISE_ALIAS: &str = "summarize";
 
+/// The version and the commit it was built from (build_commit.rs), for
+/// `--version` and `doctor`: interim builds share a version.
+const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (", env!("MACALLA_COMMIT"), ")");
+
 #[derive(Parser)]
-#[command(name = "macalla", version, about = "Local-first voice dictation.")]
+#[command(name = "macalla", version = VERSION, about = "Local-first voice dictation.")]
 struct Cli {
     /// Raise the log level and print a latency breakdown per dictation.
     #[arg(long, global = true)]
@@ -2677,7 +2681,7 @@ fn listen_on_hotkey(
 }
 
 fn doctor(cli: &Cli, language: &str) -> Result<()> {
-    println!("macalla {}", env!("CARGO_PKG_VERSION"));
+    println!("macalla {VERSION}");
     println!(
         "  platform:       {} / {}",
         std::env::consts::OS,

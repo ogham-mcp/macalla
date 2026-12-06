@@ -12,14 +12,16 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.5"
+version = "0.2.6"
 edition = "2021"
 # The floor CI actually builds on: see the `msrv` job in .github/workflows/ci.yml,
 # which must be raised alongside this line. 1.88 because the lockfile already
 # needs it -- time, plist, serde_with and the icu crates all declare it -- which
 # is what the new job found the first time it ran. Raised to 1.90 on
-# 2026-10-01 for Tauri 2.12, which declares it. Raise this only deliberately.
-rust-version = "1.90"
+# 2026-10-01 for Tauri 2.12, which declares it. Raised to 1.100, the current
+# stable, on 2026-12-02 with Tauri 2.13, whose dialog and fs plugins need 1.94:
+# the project builds on the current stable only. Raise this only deliberately.
+rust-version = "1.100"
 license = "MIT"
 repository = "https://github.com/ogham-mcp/macalla"
 authors = ["Kevin Burns"]
@@ -41,14 +43,16 @@ serde_json = "1"
 clap = { version = "4", features = ["derive"] }
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 # The non-Apple engines. Optional in the engines crate, on in both apps.
-transcribe-cpp = "0.4.0"
+transcribe-cpp = "0.5.2"
 # Model downloads: blocking, on its own thread, no tokio needed for one file.
 ureq = "3"
 sha2 = "0.11"
 dirs = "7"
 # The speech detector. Pinned exactly: its weights are compiled into
 # the crate, so a new version is a new model, measured before it is taken.
-# Review by 2026-12-13 (1.2.2 is the latest release as of 2026-11-15).
+# Held at 1.2.2: 2.0.0 (2026-11-28) passes the synthetic noise test's hiss
+# as speech at 0.5 and 0.6, and at 0.7, where it rejects the noise, drops
+# audio 1.2.2 kept in live dictation recordings. Review by 2026-12-31.
 earshot = "=1.2.2"
 
 [profile.release]

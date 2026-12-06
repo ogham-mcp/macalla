@@ -11,16 +11,16 @@
     "tauri": "tauri"
   },
   "dependencies": {
-    "@tauri-apps/api": "^2.12.1",
+    "@tauri-apps/api": "^2.13.0",
     "react": "^19.1.0",
     "react-dom": "^19.1.0"
   },
   "devDependencies": {
-    "@tauri-apps/cli": "^2.12.1",
-    "@types/react": "^19.1.8",
+    "@tauri-apps/cli": "^2.13.0",
+    "@types/react": "^19.3.3",
     "@types/react-dom": "^19.1.6",
     "@vitejs/plugin-react": "^6.0.2",
-    "typescript": "~6.0.3",
-    "vite": "^8.3.2"
+    "typescript": "^7.0.2",
+    "vite": "^8.4.0"
   }
 }

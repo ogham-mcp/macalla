@@ -51,10 +51,11 @@ impl SttEngine for ParakeetEngine {
         EngineCaps {
             streaming: false,
             owns_segmentation: false,
-            // No vocabulary biasing on this path. The dictionary's phonetic
-            // pass corrects terms afterwards, which is the whole
-            // argument for the dictionary.
-            vocab_bias: false,
+            // transcribe.cpp boosts the dictionary's written forms while the
+            // TDT decoder picks tokens, so a term can come out right first
+            // time. The phonetic pass still runs afterwards for whatever the
+            // boost does not catch.
+            vocab_bias: true,
             cpu_ok: true,
             languages: PARAKEET_TDT_V3
                 .languages
@@ -84,6 +85,8 @@ impl SttEngine for ParakeetEngine {
                 .as_deref()
                 .and_then(|l| PARAKEET_TDT_V3.language_for(l))
                 .map(str::to_string),
+            // With no terms the decoder's output is unchanged.
+            vocabulary: ctx.terms.clone(),
             ..Default::default()
         };
         self.batch.run(audio, &options)
@@ -116,5 +119,60 @@ mod tests {
         let t = engine.transcribe(&audio, &SttContext::default()).unwrap();
         assert!(t.text.contains("birch canoe"), "{}", t.text);
         assert!(t.text.contains("stockings"), "{}", t.text);
+    }
+
+    /// The technical-terms fixtures with and without the dictionary's written
+    /// forms. Prints both for the benchmark; asserts only that terms change
+    /// nothing they should not: every term the plain run already got right
+    /// is still there with the terms passed.
+    #[test]
+    fn terms_bias_the_technical_fixtures_when_the_model_is_here() {
+        let store = crate::models::Store::shared();
+        let Some(path) = store.installed(&PARAKEET_TDT_V3) else {
+            eprintln!("skipped: no Parakeet model in {}", store.dir().display());
+            return;
+        };
+        let engine = ParakeetEngine::load(&path).unwrap();
+        let terms: Vec<String> = [
+            "Terragrunt",
+            "Terraform",
+            "Azure",
+            "VNet",
+            "HCL",
+            "AWS",
+            "kubectl",
+            "Postgres",
+            "pgvector",
+            "Supabase",
+            "Proxmox",
+            "LXC",
+            "Tailscale",
+            "Ogham",
+            "MCP",
+        ]
+        .map(String::from)
+        .to_vec();
+        for name in ["tech-terms.aiff", "tech-terms-2.aiff"] {
+            let Some(file) = crate::test_fixtures::audio(name) else {
+                return;
+            };
+            let audio = AudioSegment::new(crate::apple::decode_file(&file).unwrap(), 0);
+            let plain = engine.transcribe(&audio, &SttContext::default()).unwrap();
+            let ctx = SttContext {
+                terms: terms.clone(),
+                ..Default::default()
+            };
+            let biased = engine.transcribe(&audio, &ctx).unwrap();
+            let hits = |text: &str| terms.iter().filter(|t| text.contains(t.as_str())).count();
+            eprintln!("{name} plain  ({}): {}", hits(&plain.text), plain.text);
+            eprintln!("{name} biased ({}): {}", hits(&biased.text), biased.text);
+            for term in terms.iter().filter(|t| plain.text.contains(t.as_str())) {
+                assert!(
+                    biased.text.contains(term.as_str()),
+                    "lost {term}: {}",
+                    biased.text
+                );
+            }
+        }
     }
 }

@@ -289,6 +289,8 @@ export interface Attribution {
 /** Mirrors `src-tauri::commands::About`. */
 export interface About {
   version: string;
+  /** The short commit the build came from; `-dirty` or `unknown` possible. */
+  commit: string;
   licence: string;
   attributions: Attribution[];
   links: Link[];
@@ -1256,6 +1258,11 @@ export interface TranslationOptions {
   source: string;
   /** The languages the translator lists, as codes; empty with no translator. */
   languages: string[];
+  /**
+   * The listed languages that match the system's preferred languages, in the
+   * system's order, without the language translated from: offered first.
+   */
+  preferred: string[];
   /** Why there is no translator at all, when there is not. */
   unavailable: TranslationSaid | null;
   words: TranslationWords;

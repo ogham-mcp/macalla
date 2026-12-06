@@ -2396,6 +2396,9 @@ mod tests {
         seconds: f64,
         start_takes: Duration,
         started_at: Arc<Mutex<Option<Instant>>>,
+        /// When it was first read after its start: the read that takes the
+        /// meeting's sample 0 and lets go of everything before it.
+        first_read_at: Arc<Mutex<Option<Instant>>>,
         served: usize,
         drained: Option<Box<dyn FnOnce() + Send>>,
         made: Instant,
@@ -2413,6 +2416,7 @@ mod tests {
                 seconds,
                 start_takes: Duration::ZERO,
                 started_at: Arc::new(Mutex::new(None)),
+                first_read_at: Arc::new(Mutex::new(None)),
                 served: 0,
                 drained: None,
                 made: Instant::now(),
@@ -2449,6 +2453,10 @@ mod tests {
             let Some(started) = *self.started_at.lock().unwrap() else {
                 return Ok(0);
             };
+            self.first_read_at
+                .lock()
+                .unwrap()
+                .get_or_insert_with(Instant::now);
             let rate = f64::from(SAMPLE_RATE);
             let total = (self.seconds * rate) as usize;
             let captured = ((started.elapsed().as_secs_f64() * rate) as usize).min(total);
@@ -2497,6 +2505,10 @@ mod tests {
             .logged(OTHERS, &started)
             .then(drained());
         let you = Paced::new(epoch, 3.0).logged(YOU, &started).then(drained());
+        let read_at = [
+            Arc::clone(&you.first_read_at),
+            Arc::clone(&others.first_read_at),
+        ];
 
         let meeting = prepare(&tools, Box::new(you), Some(Box::new(others)))
             .unwrap()
@@ -2510,10 +2522,19 @@ mod tests {
             "the call's audio first: a start that waits on its prompt leaves the microphone off"
         );
 
+        // Sample 0 is shared to within the moments the two sources are read
+        // at, one after the other. A busy machine can pause the thread between
+        // those two reads, so the tone is expected that much later on the
+        // call's stream, which was read first, and the test allows for the gap
+        // it measured instead of assuming there was none.
+        let [you_read, others_read] = read_at.map(|at| at.lock().unwrap().expect("read"));
+        let gap_ms = you_read.duration_since(others_read).as_millis() as i64;
         let (you_at, others_at) = (start_of(&meeting, YOU), start_of(&meeting, OTHERS));
+        let apart = others_at as i64 - you_at as i64;
         assert!(
-            you_at.abs_diff(others_at) < 150,
-            "one sound, heard {you_at} ms and {others_at} ms into the meeting"
+            (apart - gap_ms).abs() < 150,
+            "one sound, heard {you_at} ms and {others_at} ms into the meeting, \
+             with the sources read {gap_ms} ms apart"
         );
     }
 

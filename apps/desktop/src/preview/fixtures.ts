@@ -797,6 +797,7 @@ export const FIXTURE_TRANSLATION_WORDS = {
 export const FIXTURE_TRANSLATION_OPTIONS = {
   source: "en-US",
   languages: ["en-US", "en-GB", "de", "fr", "es", "it", "ja", "nl", "pt-BR", "pl"],
+  preferred: ["de", "fr"],
   unavailable: null,
   words: FIXTURE_TRANSLATION_WORDS,
 } satisfies TranslationOptions;
@@ -807,6 +808,7 @@ export const FIXTURE_TRANSLATION_OPTIONS = {
 export const FIXTURE_TRANSLATION_OPTIONS_UNAVAILABLE = {
   source: "en-US",
   languages: [],
+  preferred: [],
   unavailable: {
     text: "Translating isn't available here. It needs macOS 26 or later.",
     source: "",

@@ -15,6 +15,11 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct About {
     pub version: String,
+    /// The short commit this was built from, `-dirty` when the tree had
+    /// uncommitted changes, `unknown` outside a git checkout. Data, not
+    /// words: interim builds share a version, and this ties a report to
+    /// its build.
+    pub commit: String,
     pub licence: String,
     pub attributions: Vec<Attribution>,
     /// The website and its guide (`links.rs`).
@@ -135,6 +140,7 @@ fn about_summary() -> About {
         .collect();
     About {
         version: env!("CARGO_PKG_VERSION").to_string(),
+        commit: env!("MACALLA_COMMIT").to_string(),
         licence: "MIT".to_string(),
         attributions,
         links: crate::links::all(),

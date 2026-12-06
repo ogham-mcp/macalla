@@ -171,8 +171,9 @@ pub fn build(app: &AppHandle<Wry>) -> tauri::Result<()> {
     )?;
 
     let tray = TrayIconBuilder::new()
-        .icon(artwork(false, 0).clone())
-        .icon_as_template(TEMPLATE)
+        // A template on macOS, so the menu bar tints it for light and dark;
+        // elsewhere Tauri draws it as a plain icon.
+        .icon_templated(artwork(false, 0).clone())
         .menu(&menu)
         .show_menu_on_left_click(true)
         .on_menu_event(on_menu_event)
@@ -261,9 +262,9 @@ fn animate(
         // pixel data, not the pixels, so this is free.
         let show = |image: &Image<'static>| {
             // set_icon followed by set_icon_as_template renders twice and
-            // flickers; this sets both at once. Away from macOS it falls
-            // back to a plain set_icon.
-            if let Err(e) = tray.set_icon_with_as_template(Some(image.clone()), TEMPLATE) {
+            // flickers; this sets the image and the template flag in one
+            // call. Away from macOS it is a plain set_icon.
+            if let Err(e) = tray.set_icon_templated(Some(image.clone())) {
                 tracing::info!("tray: could not set the icon: {e}");
             }
         };

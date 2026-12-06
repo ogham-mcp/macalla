@@ -1339,6 +1339,27 @@ Neither gets `Ogham`, `Supabase`, `pgvector` or `kubectl`. Those need the
 dictionary's explicit `spoken` forms; no engine and no phonetic metric will
 reach them.
 
+### Parakeet with the dictionary's terms (2026-12-02)
+
+transcribe.cpp 0.5 boosts a list of terms while Parakeet's TDT decoder picks
+tokens. Macalla now passes the dictionary's written forms. Measured on
+`tech-terms.aiff` and `tech-terms-2.aiff` with 15 terms (Terragrunt,
+Terraform, Azure, VNet, HCL, AWS, kubectl, Postgres, pgvector, Supabase,
+Proxmox, LXC, Tailscale, Ogham, MCP), Parakeet TDT 0.6B v3 Q8_0, M-series Mac:
+
+| Run | Terms written exactly |
+|---|---|
+| No terms (0.4.2 and 0.5.2 produce identical text) | 9 of 15 |
+| Terms passed, default boost 8 | 10 of 15, plus "tailscale" in lower case |
+| Boost 12 or 16 (`TRANSCRIBE_VOCABULARY_BOOST`) | same as boost 8 |
+
+The boost fixed "Terra Grunt" and joined "tail scale". It did not reach
+"Cube control" (kubectl), "PG Vector" (pgvector), "Superbase" (Supabase) or
+"Ogam" (Ogham): spoken forms far from the written one in Parakeet's tokens.
+Those still need the dictionary's `spoken` forms, applied afterwards as
+before. No term the plain run got right was lost. Two short synthetic
+recordings: a direction, not a rate.
+
 ### Apple made general-English errors Parakeet did not
 
 Not vocabulary — ordinary words:

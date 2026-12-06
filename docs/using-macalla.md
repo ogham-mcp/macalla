@@ -23,10 +23,11 @@ System Settings, in the pane the checklist names.
 2. Hold **Right Option** and speak.
 3. Let go. The text is pasted where the cursor is.
 
-To throw a dictation away, click the **×** at the right of the overlay, or
-choose **Cancel Dictation** from the menu bar icon, before the text is pasted.
-Nothing is pasted and nothing is kept. The **×** is not shown while you hold
-the shortcut: let go first, or use the menu.
+To throw a dictation away, press **Esc** twice in a row, click the **×** at
+the right of the overlay, or choose **Cancel Dictation** from the menu bar
+icon, before the text is pasted. Nothing is pasted and nothing is kept. Esc
+twice works while you are still holding the shortcut; the **×** is not shown
+until you let go.
 
 A single dictation can run for up to 5 minutes. If you keep talking past that,
 Macalla stops and says "Stopped at the 5-minute limit. Anything after it was
@@ -227,9 +228,9 @@ arrives and is never saved.
 
 **The first time.** macOS asks whether Macalla may record the sound your Mac
 plays, with the reason "To hear the other side of a call you record as a
-meeting." Allow it. If you declined, turn it on in System Settings, under
-Privacy & Security. We have not yet confirmed the exact name of that pane on
-every version of macOS, so look for Macalla there.
+meeting." Allow it. If you declined, open System Settings, choose Privacy &
+Security, then Screen & System Audio Recording, and turn Macalla on. Macalla
+asks to record audio only, never your screen. Then start the meeting again.
 
 **While it records**, the page shows how much it has heard and whether each
 side is coming through. If the call has made no sound after 15 seconds, the

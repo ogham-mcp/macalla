@@ -38,7 +38,7 @@
 //! quotes around a quote, and the parentheses around a turn's time and an
 //! item's who-said-it.
 
-use comrak::nodes::{AstNode, ListDelimType, ListType, NodeHeading, NodeList, NodeValue};
+use comrak::nodes::{AstNode, ListDelimType, NodeHeading, NodeList, NodeStrong, NodeValue};
 use comrak::Arena;
 use std::borrow::Cow;
 
@@ -104,17 +104,15 @@ pub struct Words<'a> {
 /// A tight bullet list, and the same shape for one of its items: the bullet
 /// character and the rest only matter on the list itself (comrak reads an
 /// item's own marker from its parent list, [`NodeList::start`] aside, which
-/// only ordered lists use), so one constant serves as both.
-const BULLET_LIST: NodeList = NodeList {
-    list_type: ListType::Bullet,
-    marker_offset: 0,
-    padding: 2,
-    start: 1,
-    delimiter: ListDelimType::Period,
-    bullet_char: b'-',
-    tight: true,
-    is_task_list: false,
-};
+/// only ordered lists use), so one shape serves as both.
+fn bullet_list() -> NodeList {
+    let mut list = NodeList::bullet(b'-', true);
+    list.marker_offset = 0;
+    list.padding = 2;
+    list.start = 1;
+    list.delimiter = ListDelimType::Period;
+    list
+}
 
 /// `doc` as Markdown: a level-1 heading for the title; the summary's key
 /// points, decisions and action items when there is one, each a level-2
@@ -146,9 +144,9 @@ pub fn write(doc: &Document, words: &Words<'_>) -> String {
         for (heading, items) in lists {
             root.append(heading_node(&arena, 2, heading.to_string()));
 
-            let list = arena.alloc(NodeValue::List(BULLET_LIST).into());
+            let list = arena.alloc(NodeValue::List(bullet_list()).into());
             for item in items {
-                let list_item = arena.alloc(NodeValue::Item(BULLET_LIST).into());
+                let list_item = arena.alloc(NodeValue::Item(bullet_list()).into());
                 let paragraph = arena.alloc(NodeValue::Paragraph.into());
                 // The owner, or the text when there is no owner, opens the
                 // item's paragraph, and comrak does not escape leading
@@ -176,7 +174,7 @@ pub fn write(doc: &Document, words: &Words<'_>) -> String {
         let paragraph = arena.alloc(NodeValue::Paragraph.into());
         match &turn.speaker {
             Some(name) => {
-                let strong = arena.alloc(NodeValue::Strong.into());
+                let strong = arena.alloc(NodeValue::Strong(NodeStrong::default()).into());
                 strong.append(text_node(&arena, name.clone()));
                 paragraph.append(strong);
                 paragraph.append(text_node(&arena, format!(" ({}) ", clock(turn.start_ms))));
@@ -207,14 +205,7 @@ fn heading_node<'a>(
     level: u8,
     text: impl Into<Cow<'static, str>>,
 ) -> &'a AstNode<'a> {
-    let heading = arena.alloc(
-        NodeValue::Heading(NodeHeading {
-            level,
-            setext: false,
-            closed: false,
-        })
-        .into(),
-    );
+    let heading = arena.alloc(NodeValue::Heading(NodeHeading::new(level)).into());
     heading.append(text_node(arena, text));
     heading
 }
@@ -434,14 +425,14 @@ mod tests {
             NodeValue::List(_) => Some(Shape::List),
             NodeValue::Item(_) => Some(Shape::Item),
             NodeValue::Paragraph => Some(Shape::Paragraph),
-            NodeValue::Strong => Some(Shape::Strong),
+            NodeValue::Strong(_) => Some(Shape::Strong),
             NodeValue::CodeBlock(_) => Some(Shape::CodeBlock),
             NodeValue::HtmlBlock(_) => Some(Shape::HtmlBlock),
             NodeValue::HtmlInline(_) => Some(Shape::HtmlInline),
             NodeValue::Link(_) => Some(Shape::Link),
             NodeValue::Image(_) => Some(Shape::Image),
             NodeValue::Table(_) => Some(Shape::Table),
-            NodeValue::ThematicBreak => Some(Shape::ThematicBreak),
+            NodeValue::ThematicBreak(_) => Some(Shape::ThematicBreak),
             NodeValue::BlockQuote => Some(Shape::BlockQuote),
             _ => Some(Shape::Other),
         }
@@ -464,7 +455,7 @@ mod tests {
     }
 
     fn is_strong<'a>(node: &'a AstNode<'a>) -> bool {
-        matches!(node.data.borrow().value, NodeValue::Strong)
+        matches!(node.data.borrow().value, NodeValue::Strong(_))
     }
 
     /// A heading's level and its text, concatenated from every `Text` node

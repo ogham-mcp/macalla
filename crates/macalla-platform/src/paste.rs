@@ -408,6 +408,8 @@ pub(crate) mod own_keys {
 #[cfg(not(target_os = "macos"))]
 impl Keystrokes for SystemKeys {
     fn paste_chord(&mut self) -> crate::Result<()> {
+        #[cfg(all(feature = "hotkey", target_os = "windows"))]
+        crate::focus_windows::return_to_last_window();
         #[cfg(target_os = "windows")]
         own_keys::mark();
         let pasted = self.press_paste_chord();
@@ -418,6 +420,8 @@ impl Keystrokes for SystemKeys {
 
     fn type_text(&mut self, text: &str) -> crate::Result<()> {
         use enigo::Keyboard as _;
+        #[cfg(all(feature = "hotkey", target_os = "windows"))]
+        crate::focus_windows::return_to_last_window();
         #[cfg(target_os = "windows")]
         own_keys::mark();
         let typed = self

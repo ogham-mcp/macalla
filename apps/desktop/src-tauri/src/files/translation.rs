@@ -115,6 +115,10 @@ pub struct RunningTranslationView {
 pub struct TranslationOptionsView {
     pub source: String,
     pub languages: Vec<String>,
+    /// The listed languages that match the system's preferred languages, in
+    /// the system's order, without the language translated from. The page
+    /// offers these first, then the rest by name.
+    pub preferred: Vec<String>,
     pub unavailable: Option<Said>,
     pub words: TranslationWordsView,
 }
@@ -381,6 +385,52 @@ fn source_language(dictator: &Dictator) -> String {
         .unwrap_or_else(|| macalla_session::Config::default().language)
 }
 
+/// A tag's language, without script or region: `de` for `de-DE`.
+fn base_language(tag: &str) -> String {
+    tag.split(['-', '_'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+/// The listed languages to offer first: one for each of the system's
+/// `preferred` languages, in that order. A preference takes the listed code
+/// that is the same tag, else the bare language (`de` for `de-AT`), else the
+/// first listed code in that language. Codes in the language translated
+/// from are left out, since a meeting is not translated into its own
+/// language, and so is a code already taken.
+fn preferred_targets(preferred: &[String], listed: &[String], source: &str) -> Vec<String> {
+    let from = base_language(source);
+    let mut chosen: Vec<String> = Vec::new();
+    for want in preferred {
+        let base = base_language(want);
+        if base.is_empty() || base == from {
+            continue;
+        }
+        let open = |code: &&String| !chosen.contains(code);
+        let pick = listed
+            .iter()
+            .filter(open)
+            .find(|code| code.eq_ignore_ascii_case(want))
+            .or_else(|| {
+                listed
+                    .iter()
+                    .filter(open)
+                    .find(|code| code.eq_ignore_ascii_case(&base))
+            })
+            .or_else(|| {
+                listed
+                    .iter()
+                    .filter(open)
+                    .find(|code| base_language(code) == base)
+            });
+        if let Some(code) = pick {
+            chosen.push(code.clone());
+        }
+    }
+    chosen
+}
+
 /// What the page needs to offer a translation. `async`: the translator is
 /// asked, which must never happen on the main thread.
 #[tauri::command(async)]
@@ -390,12 +440,18 @@ pub fn meeting_translation_options(
 ) -> TranslationOptionsView {
     let source = source_language(&dictator);
     let languages = translation.0.languages();
+    let preferred = preferred_targets(
+        &macalla_platform::languages::preferred_languages(),
+        &languages,
+        &source,
+    );
     let unavailable = languages
         .is_empty()
         .then(|| said_unavailable(&Unavailable::BackendUnavailable));
     TranslationOptionsView {
         source,
         languages,
+        preferred,
         unavailable,
         words: words_view(),
     }
@@ -869,5 +925,53 @@ mod tests {
     fn a_name_with_no_extension_keeps_its_whole_stem() {
         assert_eq!(copy_name("Live meeting", "de"), "Live meeting (de).txt");
         assert_eq!(copy_name("team.sync.vtt", "fr"), "team.sync (fr).vtt");
+    }
+
+    fn strings(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn preferred_targets_follow_the_systems_order() {
+        let listed = strings(&["ar-SA", "de", "en-GB", "en-US", "es", "fr", "pt-BR"]);
+        let got = preferred_targets(&strings(&["fr-FR", "de-DE"]), &listed, "en-US");
+        assert_eq!(got, strings(&["fr", "de"]));
+    }
+
+    #[test]
+    fn preferred_targets_leave_out_the_source_language_in_every_region() {
+        let listed = strings(&["de", "en-GB", "en-US", "fr"]);
+        let got = preferred_targets(&strings(&["en-GB", "en-US", "de-DE"]), &listed, "en-US");
+        assert_eq!(got, strings(&["de"]));
+    }
+
+    #[test]
+    fn preferred_targets_prefer_the_same_tag_then_the_bare_language() {
+        let listed = strings(&["pt", "pt-BR", "zh", "zh-TW"]);
+        assert_eq!(
+            preferred_targets(&strings(&["pt-BR"]), &listed, "en-US"),
+            strings(&["pt-BR"])
+        );
+        assert_eq!(
+            preferred_targets(&strings(&["zh-Hans-CN"]), &listed, "en-US"),
+            strings(&["zh"])
+        );
+        assert_eq!(
+            preferred_targets(&strings(&["pt-PT"]), &strings(&["pt-BR"]), "en-US"),
+            strings(&["pt-BR"])
+        );
+    }
+
+    #[test]
+    fn preferred_targets_skip_unlisted_and_repeated_languages() {
+        let listed = strings(&["de", "fr"]);
+        let got = preferred_targets(
+            &strings(&["ga-IE", "de-DE", "de-AT", "fr"]),
+            &listed,
+            "en-US",
+        );
+        assert_eq!(got, strings(&["de", "fr"]));
+        assert!(preferred_targets(&[], &listed, "en-US").is_empty());
+        assert!(preferred_targets(&strings(&["de"]), &[], "en-US").is_empty());
     }
 }

@@ -22,7 +22,7 @@ use macalla_core::{Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::endpoint::MAX_MODELS;
+use crate::endpoint::{redacted, MAX_MODELS};
 
 /// <https://ai.google.dev/api/models#method:-models.list>
 pub const LISTING_URL: &str = "https://generativelanguage.googleapis.com/v1beta/models";
@@ -188,27 +188,6 @@ fn percent_encode(value: &str) -> String {
     out
 }
 
-/// `url` with any userinfo removed, for an error message. Gemini's own URL
-/// never carries any, but every provider in this crate redacts before
-/// putting a URL in an error -- see [`crate::endpoint::redacted`], which this
-/// mirrors rather than imports, since pulling in an OpenAI-compatible module
-/// for one string helper would misstate why this module exists on its own.
-fn redacted(url: &str) -> String {
-    let Some((scheme, rest)) = url.split_once("://") else {
-        return url.to_string();
-    };
-    match rest.split_once('/') {
-        Some((authority, tail)) => {
-            let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-            format!("{scheme}://{host}/{tail}")
-        }
-        None => {
-            let host = rest.rsplit_once('@').map_or(rest, |(_, h)| h);
-            format!("{scheme}://{host}")
-        }
-    }
-}
-
 /// A bounded `GET` with the key in `x-goog-api-key`, never the URL.
 fn get(agent: &ureq::Agent, url: &str, key: &str) -> std::result::Result<String, String> {
     let mut response = agent
@@ -281,6 +260,32 @@ pub fn parse_listing(raw: &str) -> Result<Listing> {
 mod tests {
     use super::*;
     use crate::test_support::{serve, serve_once};
+
+    #[test]
+    fn a_failed_list_never_shows_a_password_with_a_slash_in_it() {
+        // A password typed with a raw '/' used to end the authority early and
+        // be shown whole. The request must fail without reaching a server: a
+        // CI runner's resolver answered for every name tried, `.invalid`
+        // included. A whole-request limit of one nanosecond has passed before
+        // any lookup completes, so the request fails on every machine and its
+        // address goes into the error.
+        let direct: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_nanos(1)))
+            .build()
+            .into();
+        let err = list_models_at(
+            "http://someone.invalid:pa/ss@gemini.invalid/v1beta/models",
+            "key",
+            &direct,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(!err.contains("pa/ss") && !err.contains("someone"), "{err}");
+        assert!(
+            err.contains("the request to http://gemini.invalid/v1beta/models failed"),
+            "{err}"
+        );
+    }
 
     fn page(models: Vec<Value>, next_page_token: Option<&str>) -> String {
         let mut body = serde_json::json!({"models": models});

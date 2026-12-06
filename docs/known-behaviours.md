@@ -245,3 +245,16 @@ installs it, or sets it to open at login.
 
 **What to do.** Nothing. If Espanso stays off after a dictation, run
 `espanso cmd enable` and tell us.
+
+## On Windows, Macalla cannot paste into a program running as administrator
+
+**What you notice.** You dictate into a program that you opened with "Run as
+administrator", such as an administrator Command Prompt. Nothing appears in
+it. The overlay finishes as usual.
+
+**Why it happens.** Windows does not let an ordinary program send keystrokes
+to a program running as administrator. Macalla runs as an ordinary program,
+so its Ctrl+V does not reach that window.
+
+**What to do.** Your dictation is in History: copy it from there. Or open
+the program without "Run as administrator" when you want to dictate into it.

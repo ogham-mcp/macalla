@@ -1,0 +1,9 @@
+{
+  "bundle": {
+    "resources": {
+      "windows-runtime/msvcp140.dll": "msvcp140.dll",
+      "windows-runtime/vcruntime140.dll": "vcruntime140.dll",
+      "windows-runtime/vcruntime140_1.dll": "vcruntime140_1.dll"
+    }
+  }
+}

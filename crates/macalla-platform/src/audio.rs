@@ -89,6 +89,12 @@ impl Faults {
     fn warnings(&self) -> u64 {
         self.warnings.load(Ordering::Relaxed)
     }
+
+    /// Whether the device went away, without clearing the fault: the stream
+    /// may still be polled, and the poll must still report it.
+    fn is_lost(&self) -> bool {
+        self.fatal.load(Ordering::Acquire) == Fatal::Lost as u8
+    }
 }
 
 /// A live microphone: a cpal input stream writing into a ring, with
@@ -394,6 +400,15 @@ impl Capture {
         &self.device_name
     }
 
+    /// Whether the device went away under this stream. An armed stream is
+    /// not polled, so this is how its owner finds out: a USB microphone
+    /// unplugged and plugged back returns under the same name, while the
+    /// stream built on it before stays dead, and on Windows playing it then
+    /// fails with "Stream command channel closed". Drop it and open again.
+    pub fn is_lost(&self) -> bool {
+        self.faults.is_lost()
+    }
+
     pub fn input_rate(&self) -> u32 {
         self.input_rate
     }
@@ -565,6 +580,28 @@ mod tests {
             f.record(&err(kind));
             assert_eq!(f.take_fatal(), Some(Fatal::Lost), "{kind:?}");
         }
+    }
+
+    #[test]
+    fn a_lost_device_can_be_seen_without_clearing_the_fault() {
+        // An armed stream is not polled, so nothing takes its fault. The
+        // session asks whether it is dead while idle and at the keypress, and
+        // asking must leave the fault for whoever polls the stream next.
+        let f = Faults::default();
+        assert!(!f.is_lost());
+        f.record(&err(cpal::ErrorKind::DeviceNotAvailable));
+        assert!(f.is_lost());
+        assert!(f.is_lost(), "asking twice gives the same answer");
+        assert_eq!(f.take_fatal(), Some(Fatal::Lost));
+    }
+
+    #[test]
+    fn a_denied_microphone_is_not_a_lost_one() {
+        // Opening it again would be refused again, and the refusal has to
+        // reach the user as a permission problem, not be hidden by a re-arm.
+        let f = Faults::default();
+        f.record(&err(cpal::ErrorKind::PermissionDenied));
+        assert!(!f.is_lost());
     }
 
     #[test]

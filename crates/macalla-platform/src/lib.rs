@@ -3,6 +3,11 @@
 
 pub mod audio;
 pub mod decode;
+// The rule is pure and tested everywhere; only Windows uses it.
+#[cfg_attr(not(all(feature = "hotkey", target_os = "windows")), allow(dead_code))]
+mod focus;
+#[cfg(all(feature = "hotkey", target_os = "windows"))]
+mod focus_windows;
 #[cfg(all(feature = "hotkey", target_os = "windows"))]
 mod hook;
 pub mod hotkey;
@@ -10,6 +15,7 @@ pub mod hotkey;
 mod hotkey_windows;
 #[cfg(target_os = "macos")]
 mod keys;
+pub mod languages;
 #[cfg(target_os = "macos")]
 pub mod mute;
 pub mod onboarding;
