@@ -108,8 +108,8 @@ pasted. Try again."
 Transcription turns your speech into text. Choose it on the **Models** page.
 
 - **Apple Speech** runs on your Mac and is the default. It needs no download.
-- **Downloadable models** also run on your Mac: Parakeet, Nemotron and
-  Whisper. Each is downloaded once from the Models page.
+- **Downloadable models** also run on your Mac: Parakeet, Nemotron, Whisper
+  and Cohere Transcribe 2. Each is downloaded once from the Models page.
 - **Cloud services** (OpenAI, Gemini, Mistral, OpenRouter, ElevenLabs and
   Cohere) send your recording to that company. They are off until you add your
   own key for the provider under **Providers**. Keys stay in your Mac's

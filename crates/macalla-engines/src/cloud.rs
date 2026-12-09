@@ -45,6 +45,19 @@ pub struct Dictionary {
     pub reject_chars: &'static [char],
 }
 
+/// What a provider does with a request that carries no language.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoLanguage {
+    /// Leave the field out: the provider detects the language itself.
+    Omit,
+    /// Refuse before sending: the field is required and the model cannot
+    /// detect the language.
+    Refuse,
+    /// Send this value in the field: the field is required, and this value
+    /// asks the model to detect the language.
+    Send(&'static str),
+}
+
 /// One provider's row: base URL, default model, and how language and the
 /// dictionary go out. Every field comes from a verified fact.
 #[derive(Clone, Copy)]
@@ -58,7 +71,8 @@ pub struct ProviderSpec {
     pub default_model: Option<&'static str>,
     /// The multipart field the language goes out on, for the given model.
     pub language_field: fn(model: &str) -> &'static str,
-    pub language_required: bool,
+    /// What to do when no language was given, for the given model.
+    pub no_language: fn(model: &str) -> NoLanguage,
     /// The dictionary field for the given model, or `None` if that model
     /// takes no dictionary at all.
     pub dictionary: fn(model: &str) -> Option<Dictionary>,
@@ -79,7 +93,7 @@ pub const OPENAI: ProviderSpec = ProviderSpec {
     url: "https://api.openai.com/v1/audio/transcriptions",
     default_model: Some("gpt-transcribe"),
     language_field: openai_language_field,
-    language_required: false,
+    no_language: |_model| NoLanguage::Omit,
     dictionary: openai_dictionary,
 };
 
@@ -116,7 +130,7 @@ pub const MISTRAL: ProviderSpec = ProviderSpec {
     url: "https://api.mistral.ai/v1/audio/transcriptions",
     default_model: Some("voxtral-mini-latest"),
     language_field: |_model| "language",
-    language_required: false,
+    no_language: |_model| NoLanguage::Omit,
     dictionary: |_model| {
         Some(Dictionary {
             field: "context_bias",
@@ -126,13 +140,25 @@ pub const MISTRAL: ProviderSpec = ProviderSpec {
     },
 };
 
-/// <https://docs.cohere.com/reference/create-audio-transcription>
+/// <https://docs.cohere.com/reference/create-audio-transcription> and
+/// <https://docs.cohere.com/docs/transcribe>
+///
+/// `language` is required. Transcribe 2 (`cohere-transcribe-2.0` and
+/// `-nano`, both listed as live on 2026-12-07) also takes `auto` there and
+/// detects the language; the first model, `cohere-transcribe-03-2026`,
+/// cannot. The guide recommends Transcribe 2 for new projects.
 pub const COHERE: ProviderSpec = ProviderSpec {
     id: "cloud-cohere",
     url: "https://api.cohere.com/v2/audio/transcriptions",
-    default_model: Some("cohere-transcribe-03-2026"),
+    default_model: Some("cohere-transcribe-2.0"),
     language_field: |_model| "language",
-    language_required: true,
+    no_language: |model| {
+        if model.starts_with("cohere-transcribe-2") {
+            NoLanguage::Send("auto")
+        } else {
+            NoLanguage::Refuse
+        }
+    },
     // No vocabulary/biasing field is documented at all.
     dictionary: |_model| None,
 };
@@ -144,7 +170,7 @@ pub const OPENROUTER: ProviderSpec = ProviderSpec {
     // OpenRouter documents no default model for this endpoint.
     default_model: None,
     language_field: |_model| "language",
-    language_required: false,
+    no_language: |_model| NoLanguage::Omit,
     // Only `prompt`, and it is documented as accepted but ignored.
     dictionary: |_model| None,
 };
@@ -250,9 +276,6 @@ impl SttEngine for CloudEngine {
     }
 
     fn transcribe(&self, audio: &AudioSegment, ctx: &SttContext) -> Result<Transcript> {
-        if self.provider.language_required && ctx.language.is_none() {
-            return Err(self.error("requires a language and none was given".into()));
-        }
         let model = self.model().ok_or_else(|| {
             self.error(
                 "no model was chosen: this provider has no default, call \
@@ -260,17 +283,25 @@ impl SttEngine for CloudEngine {
                     .into(),
             )
         })?;
+        let no_language = (self.provider.no_language)(model);
+        if no_language == NoLanguage::Refuse && ctx.language.is_none() {
+            return Err(self.error("requires a language and none was given".into()));
+        }
 
         let mut form = Multipart::new();
         form.text("model", model);
-        if let Some(language) = ctx.language.as_deref() {
+        match (ctx.language.as_deref(), no_language) {
             // The context carries a BCP-47 tag such as en-GB; every provider
             // here documents an ISO-639-1 code such as en, so only the primary
             // subtag goes out.
-            form.text(
+            (Some(language), _) => form.text(
                 (self.provider.language_field)(model),
                 &primary_subtag(language),
-            );
+            ),
+            (None, NoLanguage::Send(value)) => {
+                form.text((self.provider.language_field)(model), value)
+            }
+            (None, _) => {}
         }
         if let Some(dictionary) = (self.provider.dictionary)(model) {
             let terms = ctx
@@ -794,34 +825,66 @@ mod tests {
     }
 
     #[test]
-    fn cohere_without_a_language_fails_before_any_request_is_sent() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = format!("http://{}", listener.local_addr().unwrap());
-        let e = engine(&COHERE, address, "key");
-        let err = e
-            .transcribe(&segment(), &SttContext::default())
-            .unwrap_err();
-        assert!(err.to_string().contains("requires a language"), "{err}");
-        drop(listener);
-    }
-
-    #[test]
-    fn cohere_with_a_language_sends_the_required_field() {
+    fn cohere_defaults_to_transcribe_2() {
         let (address, server) = serve_once("200 OK", reply("hola"));
         let e = engine(&COHERE, address, "key");
         let ctx = SttContext {
             terms: vec![],
             language: Some("es".into()),
         };
+        e.transcribe(&segment(), &ctx).unwrap();
+        let (_, sent) = server.join().unwrap();
+        let body = body_text(&sent);
+        assert!(
+            body.contains("name=\"model\"\r\n\r\ncohere-transcribe-2.0\r\n"),
+            "{body}"
+        );
+    }
+
+    #[test]
+    fn cohere_with_a_language_sends_it() {
+        let (address, server) = serve_once("200 OK", reply("hola"));
+        let e = engine(&COHERE, address, "key");
+        let ctx = SttContext {
+            terms: vec![],
+            language: Some("es-ES".into()),
+        };
         let out = e.transcribe(&segment(), &ctx).unwrap();
         assert_eq!(out.text, "hola");
         let (_, sent) = server.join().unwrap();
         let body = body_text(&sent);
-        assert!(
-            body.contains("name=\"model\"\r\n\r\ncohere-transcribe-03-2026"),
-            "{body}"
-        );
-        assert!(body.contains("name=\"language\"\r\n\r\nes"), "{body}");
+        assert!(body.contains("name=\"language\"\r\n\r\nes\r\n"), "{body}");
+    }
+
+    #[test]
+    fn cohere_transcribe_2_without_a_language_asks_the_model_to_detect_it() {
+        // Transcribe 2 takes `auto` in the required language field
+        // (docs.cohere.com/docs/transcribe, "New capabilities").
+        for model in ["cohere-transcribe-2.0", "cohere-transcribe-2.0-nano"] {
+            let (address, server) = serve_once("200 OK", reply("hello"));
+            let e = engine(&COHERE, address, "key").with_model(model);
+            let out = e.transcribe(&segment(), &SttContext::default()).unwrap();
+            assert_eq!(out.text, "hello");
+            let (_, sent) = server.join().unwrap();
+            let body = body_text(&sent);
+            assert!(
+                body.contains("name=\"language\"\r\n\r\nauto\r\n"),
+                "{model}: {body}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_first_cohere_model_without_a_language_fails_before_any_request_is_sent() {
+        // cohere-transcribe-03-2026 has no language detection.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let e = engine(&COHERE, address, "key").with_model("cohere-transcribe-03-2026");
+        let err = e
+            .transcribe(&segment(), &SttContext::default())
+            .unwrap_err();
+        assert!(err.to_string().contains("requires a language"), "{err}");
+        drop(listener);
     }
 
     #[test]

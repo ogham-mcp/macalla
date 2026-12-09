@@ -65,6 +65,8 @@ pub enum Family {
     Parakeet,
     Nemotron,
     Whisper,
+    /// Cohere Transcribe 2, transcribe.cpp's `cohere_v2`.
+    CohereV2,
 }
 
 impl ModelSpec {
@@ -262,6 +264,68 @@ pub const WHISPER_MEDIUM: ModelSpec = ModelSpec {
             831 MB download.",
 };
 
+// Cohere Transcribe 2, released by Cohere on 2026-12-07 under Apache-2.0 and
+// ported by handy-computer to transcribe.cpp 0.6.0, validated there against
+// the Transformers reference. Measured here on 2026-12-07 (docs/benchmarks.md,
+// "Cohere Transcribe 2 on this Mac"). The 14 languages are transcribe.cpp's
+// catalogue list for both files. Neither model takes a vocabulary, so the
+// dictionary works only after the words are written.
+
+/// The languages both Cohere Transcribe 2 models speak.
+const COHERE_V2_LANGUAGES: &[&str] = &[
+    "en", "fr", "de", "it", "es", "pt", "el", "nl", "pl", "zh", "ja", "ko", "vi", "ar",
+];
+
+/// Cohere Transcribe 2 Nano, Q8_0: 456M parameters.
+pub const COHERE_TRANSCRIBE_2_NANO: ModelSpec = ModelSpec {
+    id: "cohere-transcribe-2.0-nano",
+    engine: "cohere-transcribe-2-nano",
+    name: "Cohere Transcribe 2 Nano",
+    file: "cohere-transcribe-2.0-nano-Q8_0.gguf",
+    url: "https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-gguf/resolve/main/cohere-transcribe-2.0-nano-Q8_0.gguf",
+    sha256: "2afb16bce03e75f2c25aefc3dbc0eaba8734a98a6ddb3bba50147d6b6fcbcd89",
+    bytes: 527_797_280,
+    licence: "Apache-2.0",
+    attribution: "Cohere Transcribe 2 Nano by Cohere (huggingface.co/CohereLabs/cohere-transcribe-2.0-nano), \
+                  converted to GGUF and quantised to Q8_0 by handy-computer \
+                  (huggingface.co/handy-computer/cohere-transcribe-2.0-nano-gguf). Licensed under \
+                  Apache-2.0. Macalla uses the file unmodified.",
+    family: Family::CohereV2,
+    languages: COHERE_V2_LANGUAGES,
+    engine_name: "Cohere Transcribe 2 Nano",
+    group: "Cohere",
+    blurb: "14 languages, among them Chinese, Japanese, Korean and Arabic, and fewer \
+            mistakes than Parakeet on medical terms here. Your dictionary corrects its text \
+            afterwards, but it does not listen for your words as it hears you, so Parakeet does \
+            better on terms you have added. A 527 MB download. Text arrives at each pause \
+            rather than as you speak.",
+};
+
+/// Cohere Transcribe 2, Q8_0: 2B parameters. A download three times the size
+/// of the others, offered as an opt-in large model, never a default, for
+/// whoever wants the accuracy and has the room.
+pub const COHERE_TRANSCRIBE_2: ModelSpec = ModelSpec {
+    id: "cohere-transcribe-2.0",
+    engine: "cohere-transcribe-2",
+    name: "Cohere Transcribe 2",
+    file: "cohere-transcribe-2.0-Q8_0.gguf",
+    url: "https://huggingface.co/handy-computer/cohere-transcribe-2.0-gguf/resolve/main/cohere-transcribe-2.0-Q8_0.gguf",
+    sha256: "5541edf296d1c2eac72aa299d653ad750dc1161c8986e1a3df560c3f1507d9ca",
+    bytes: 2_352_361_856,
+    licence: "Apache-2.0",
+    attribution: "Cohere Transcribe 2 by Cohere (huggingface.co/CohereLabs/cohere-transcribe-2.0), \
+                  converted to GGUF and quantised to Q8_0 by handy-computer \
+                  (huggingface.co/handy-computer/cohere-transcribe-2.0-gguf). Licensed under \
+                  Apache-2.0. Macalla uses the file unmodified.",
+    family: Family::CohereV2,
+    languages: COHERE_V2_LANGUAGES,
+    engine_name: "Cohere Transcribe 2",
+    group: "Cohere",
+    blurb: "Nano's 14 languages, and the fewest mistakes here on medical terms. Your \
+            dictionary corrects its text afterwards, but it does not listen for your words as \
+            it hears you. Slower than Nano, and a 2352 MB download.",
+};
+
 /// Every model this build knows how to fetch, in the order the Engine card
 /// lists them.
 pub fn catalogue() -> &'static [ModelSpec] {
@@ -271,6 +335,8 @@ pub fn catalogue() -> &'static [ModelSpec] {
         WHISPER_SMALL_EN,
         WHISPER_MEDIUM_EN,
         WHISPER_MEDIUM,
+        COHERE_TRANSCRIBE_2_NANO,
+        COHERE_TRANSCRIBE_2,
     ]
 }
 

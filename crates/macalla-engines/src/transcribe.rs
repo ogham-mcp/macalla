@@ -35,6 +35,7 @@ pub(crate) fn open(spec: &'static ModelSpec, path: &Path) -> Result<Box<dyn SttE
         Family::Parakeet => Box::new(crate::parakeet::ParakeetEngine::load(path)?),
         Family::Nemotron => Box::new(crate::nemotron::NemotronEngine::load(path)?),
         Family::Whisper => Box::new(crate::whisper::WhisperEngine::load(spec, path)?),
+        Family::CohereV2 => Box::new(crate::cohere::CohereEngine::load(spec, path)?),
     })
 }
 

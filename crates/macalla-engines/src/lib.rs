@@ -20,6 +20,8 @@ mod session_lock;
 
 #[cfg(feature = "engine-cloud")]
 pub mod cloud;
+#[cfg(feature = "engine-transcribe")]
+pub mod cohere;
 #[cfg(feature = "engine-cloud")]
 pub mod elevenlabs;
 #[cfg(feature = "engine-cloud")]

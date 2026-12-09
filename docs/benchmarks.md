@@ -2696,6 +2696,31 @@ words and the comma splice after "landing zone" costs nothing.
   that day's cleanup requests to its three text models, the prompt comparison
   and the rerun included. The other providers' bills were not read.
 
+## Cohere Transcribe 2 (2026-12-07)
+
+Cohere released Transcribe 2 on 2026-12-07 and Macalla's Cohere engine moved
+to it. `macalla transcribe --cloud cohere --model <model> --raw` on the three
+fixtures in `bench/wer-input.json`, scored with `bench/engine-wer.py`, the same
+method as "Cloud transcription (2026-09-11)". Language `en`, no dictionary
+(Cohere has no field for one). The first model ran again beside it, and
+reproduced its September figures exactly.
+
+| Model | control-harvard | tech-terms | clinical |
+|---|---|---|---|
+| cohere-transcribe-03-2026 | 0.000 | 0.133 | 0.203 |
+| cohere-transcribe-2.0 | 0.000 | 0.133 | 0.172 |
+
+- **Better on the clinical clip only**: 11 of 64 words wrong against 13. The
+  technical clip came back the same, "Terra Grunt" and "Cube Control" in both.
+- **Time per request was about the same once the key was not throttled:**
+  three runs each on tech-terms took 1,088 to 1,143 ms for cohere-transcribe-2.0,
+  926 to 1,493 ms for cohere-transcribe-2.0-nano and 1,134 to 1,436 ms for
+  cohere-transcribe-03-2026, wall time including process start. The first
+  pass, eight requests back to back, took 7 to 9 s each for Transcribe 2: the
+  key is a trial key, limited to five requests a minute, so those times are
+  throttling, not the model.
+- One request per clip, so a difference of one word is noise.
+
 ## Note on the Apple Intelligence setting
 
 Decided 2026-09-08: Apple Intelligence stays **on for testing** and **off for
@@ -4621,6 +4646,47 @@ exists to do.
 - The reference is itself automatic and is wrong in places; where the two
   disagree this does not say which is right.
 - No speaker turns or timestamps were compared, only words.
+
+## Cohere Transcribe 2 on this Mac (2026-12-07)
+
+Cohere released Transcribe 2 and Transcribe 2 Nano on 2026-12-07 under
+Apache-2.0, and transcribe.cpp 0.6.0 added them the same day as the
+`cohere_v2` family, validated there against the Transformers reference. The
+files are handy-computer's Q8_0 conversions, SHA-256 checked:
+`cohere-transcribe-2.0-nano-Q8_0.gguf` (527,797,280 bytes) and
+`cohere-transcribe-2.0-Q8_0.gguf` (2,352,361,856 bytes).
+
+`macalla transcribe --engine <engine> --language en-GB --raw` on the three
+fixtures in `bench/wer-input.json`, scored with `bench/engine-wer.py`: the
+path dictation takes, with the core cutting at the pauses. Parakeet ran the
+same way beside them.
+
+| Fixture | Transcribe 2 Nano | Transcribe 2 | Parakeet TDT v3 |
+|---|---:|---:|---:|
+| control-harvard | 0.000 | 0.000 | 0.013 |
+| tech-terms | 0.133 | 0.133 | 0.067 |
+| clinical | 0.172 | 0.156 | 0.219 |
+
+- **Parakeet's tech-terms figure had the dictionary in it.** `--raw` skips the
+  correction after the engine, not the terms Parakeet is given while it
+  decodes, and the dictionary in use held Terragrunt and kubectl. Without
+  terms Parakeet scores 0.133 there, as in "Cloud transcription (2026-09-11)",
+  level with both Cohere models. Neither Cohere model takes a vocabulary, so
+  for them the dictionary works only afterwards.
+- **Both Cohere models made fewer mistakes on the clinical fixture**: 11 and
+  10 words of 64, against Parakeet's 14 in this run and 15 in September.
+- **Parakeet's one control error is "Glew" for "Glue"**, and a build on
+  transcribe.cpp 0.5.2 from 2026-11-01 wrote the same, so it is not a change in
+  0.6.0.
+- **Peak footprint** on the clinical fixture, from `/usr/bin/time -l`: 158 MiB
+  for Nano, 184 MiB for the 2B and 203 MiB for Parakeet. The weights are
+  mapped from the file, so they count against the page cache rather than the
+  process.
+- **No timings are given.** The run was a debug build with the machine's load
+  average near 9.7. A separate release-mode probe of the whole clips, under
+  the same load, put the 2B at about twice Nano's compute, with Nano close to
+  Parakeet.
+- One run per fixture, so a difference of one word is noise.
 
 ## Memory after transcribe.cpp 0.4.1 maps the weights (2026-11-01)
 

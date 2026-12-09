@@ -663,9 +663,11 @@ pub fn cloud_transcription_compiled_in() -> bool {
 /// One id's measured words wrong on transcription: the everyday, technical
 /// and clinical clips of 80, 30 and 64 words (174 total), before the
 /// dictionary. From `docs/benchmarks.md`: the local engines are measured in
-/// "Canary 180M Flash and Whisper, the small models" and "Nemotron 3.5 ASR
-/// streaming 0.6b, against Parakeet and Apple"; the providers are measured
-/// in "Cloud transcription (2026-09-11)", with no dictionary sent. One
+/// "Canary 180M Flash and Whisper, the small models", "Nemotron 3.5 ASR
+/// streaming 0.6b, against Parakeet and Apple" and "Cohere Transcribe 2 on
+/// this Mac"; the providers are measured in "Cloud transcription
+/// (2026-09-11)", with no dictionary sent, except Cohere's, which is
+/// Transcribe 2 from "Cohere Transcribe 2 (2026-12-07)". One
 /// request per clip, so a difference of one word is noise.
 ///
 /// Keyed by [`macalla_engines::registry::EngineInfo::id`] for a local engine
@@ -677,6 +679,8 @@ const MEASURED_TRANSCRIPTION: &[(&str, [u16; 3])] = &[
     ("apple-speech", [2, 6, 18]),
     ("parakeet-tdt-v3", [0, 4, 15]),
     ("nemotron-3.5-streaming", [0, 4, 14]),
+    ("cohere-transcribe-2-nano", [0, 4, 11]),
+    ("cohere-transcribe-2", [0, 4, 10]),
     ("whisper-small.en", [0, 6, 16]),
     ("whisper-medium.en", [0, 2, 15]),
     ("whisper-medium", [0, 4, 14]),
@@ -684,7 +688,7 @@ const MEASURED_TRANSCRIPTION: &[(&str, [u16; 3])] = &[
     ("gemini", [0, 4, 9]),
     ("mistral", [0, 4, 14]),
     ("elevenlabs", [0, 0, 5]),
-    ("cohere", [0, 4, 13]),
+    ("cohere", [0, 4, 11]),
 ];
 
 /// The measured words-wrong triple for `id`, an engine or provider id, or

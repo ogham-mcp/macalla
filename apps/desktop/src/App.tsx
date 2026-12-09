@@ -505,9 +505,9 @@ const CLOUD_STT: Record<string, { model: string; blurb: string }> = {
       "Uses your Dictionary, which adds 20% to the cost. Your text arrives shortly after you stop dictating.",
   },
   cohere: {
-    model: "cohere-transcribe-03-2026",
+    model: "cohere-transcribe-2.0",
     blurb:
-      "Needs the language set, and doesn't use your Dictionary. Your text arrives shortly after you stop dictating.",
+      "Your Dictionary corrects its text afterwards; your terms are not sent to Cohere. Your text arrives shortly after you stop dictating.",
   },
 };
 
