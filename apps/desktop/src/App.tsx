@@ -43,6 +43,8 @@ import {
   historySetRetention,
   unloadChoice,
   unloadChoose,
+  cleanTranscript,
+  cleanTranscriptSet,
   openSettingsPane,
   requestPermission,
   revealPath,
@@ -76,6 +78,7 @@ import {
   type SentAgain,
   type RetentionView,
   type UnloadView,
+  type CleanTranscriptView,
   type StepSummary,
   type TermView,
   meetingCancel,
@@ -500,9 +503,9 @@ const CLOUD_STT: Record<string, { model: string; blurb: string }> = {
     blurb: "Uses your Dictionary. Your text arrives shortly after you stop dictating.",
   },
   elevenlabs: {
-    model: "scribe_v2",
+    model: "scribe_v3",
     blurb:
-      "Uses your Dictionary, which adds 20% to the cost. Your text arrives shortly after you stop dictating.",
+      "Uses your Dictionary, which ElevenLabs charges extra for: see elevenlabs.io/pricing/api. Your text arrives shortly after you stop dictating.",
   },
   cohere: {
     model: "cohere-transcribe-2.0",
@@ -923,6 +926,40 @@ function ProvidersCard({
   );
 }
 
+/** The model's own clean transcript, under the engine in use, shown only
+ * when that engine offers one. Keyed by the chosen engine where it is drawn,
+ * so choosing another engine asks again. */
+function CleanTranscriptSwitch() {
+  const [view, setView] = useState<CleanTranscriptView | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    cleanTranscript()
+      .then(setView)
+      .catch(() => undefined);
+  }, []);
+
+  const change = (on: boolean) => {
+    setError(null);
+    cleanTranscriptSet(on)
+      .then(() => cleanTranscript())
+      .then(setView)
+      .catch((e: unknown) => setError(String(e)));
+  };
+
+  if (!view?.offered) return null;
+  return (
+    <>
+      <label className="setting-row">
+        <input type="checkbox" checked={view.on} onChange={(e) => change(e.target.checked)} />
+        <span>{view.label}</span>
+      </label>
+      <p className="card-meta">{view.about}</p>
+      {error && <p className="card-error">{error}</p>}
+    </>
+  );
+}
+
 /** What is transcribing right now, and, when it is a provider, what shows
  * the words while the person is still speaking. */
 function InUseCard({
@@ -967,6 +1004,7 @@ function InUseCard({
       ) : (
         <p className="card-meta">Loading…</p>
       )}
+      {chosen && <CleanTranscriptSwitch key={`${chosen.source}:${chosen.id}`} />}
       {/* Outside the `chosen` branch: the stored transcription id can
        * match no option at all (a provider or a local engine not in
        * this build), leaving `chosen` `null` and the card showing

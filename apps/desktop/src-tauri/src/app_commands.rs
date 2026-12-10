@@ -22,6 +22,8 @@ const APP_COMMANDS: &[&str] = &[
     "microphone_choose",
     "unload_choice",
     "unload_choose",
+    "clean_transcript",
+    "clean_transcript_set",
     "about",
     "licenses",
     "dictionary_info",

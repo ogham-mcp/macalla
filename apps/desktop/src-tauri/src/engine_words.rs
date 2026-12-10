@@ -24,6 +24,15 @@ const NO_MODEL_NOTICE: &str = "No speech model is downloaded yet. Download one o
 const NO_MODEL_NOTICE_TRAY: &str = "No speech model is downloaded yet. Download one on the Models \
      page, then choose Start Dictation from the tray.";
 
+/// The switch for the model's own clean transcript, under the engine on the
+/// Models page's In use card, shown only when the chosen engine offers one
+/// (`commands.rs`'s `clean_transcript`).
+pub(crate) const CLEAN_TRANSCRIPT_LABEL: &str = "Let the model remove filler words";
+
+/// The sentence above that switch.
+pub(crate) const CLEAN_TRANSCRIPT_ABOUT: &str = "This engine can leave out um, uh and repeated \
+     words as it writes. It can also change a word you said, so it is off until you turn it on.";
+
 pub(crate) fn download_to_start(model: &str, megabytes: u64) -> String {
     DOWNLOAD_TO_START
         .replace("{model}", model)

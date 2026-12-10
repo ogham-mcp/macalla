@@ -49,6 +49,11 @@ const ENGINE_SETTING: &str = "engine";
 /// system default, because the store has no way to remove a key.
 const DEVICE_SETTING: &str = "device";
 
+/// The settings key for asking a model that offers it for its own clean
+/// transcript (Cohere Transcribe 2). `"on"` when the person turned it on;
+/// anything else, including never set, is off.
+const CLEAN_TRANSCRIPT_SETTING: &str = "clean_transcript";
+
 /// The settings key for how long an idle local engine stays loaded before it
 /// is dropped to free its memory (a resident Parakeet is ~900 MB; SPEC §7's
 /// idle budget is 400 MB): a number of minutes, or `"indefinite"` to keep it
@@ -470,6 +475,25 @@ impl HistoryHandle {
             .and_then(|store| store.setting(UNLOAD_SETTING).ok().flatten())
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| UNLOAD_DEFAULT_MINUTES.to_string())
+    }
+
+    /// Whether the person asked for the model's own clean transcript, where
+    /// the engine offers one. Off until they turn it on.
+    pub fn clean_transcript_choice(&self) -> bool {
+        let guard = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        guard
+            .as_ref()
+            .and_then(|store| store.setting(CLEAN_TRANSCRIPT_SETTING).ok().flatten())
+            .is_some_and(|v| v == "on")
+    }
+
+    /// Turn the model's own clean transcript on or off.
+    pub fn set_clean_transcript_choice(&self, on: bool) -> Result<(), CommandError> {
+        let mut guard = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(store) = guard.as_mut() else {
+            return Err(HISTORY_OFF_CHOICE.into());
+        };
+        Ok(store.set_setting(CLEAN_TRANSCRIPT_SETTING, if on { "on" } else { "" })?)
     }
 
     /// Set how long an idle local engine stays loaded: one of

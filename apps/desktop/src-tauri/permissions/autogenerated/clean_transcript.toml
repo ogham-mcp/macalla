@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-clean-transcript"
+description = "Enables the clean_transcript command without any pre-configured scope."
+commands.allow = ["clean_transcript"]
+
+[[permission]]
+identifier = "deny-clean-transcript"
+description = "Denies the clean_transcript command without any pre-configured scope."
+commands.deny = ["clean_transcript"]

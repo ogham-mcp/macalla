@@ -244,6 +244,7 @@ mod tests {
                 "bouillabaisse",
             ]),
             language: Some("en-US".into()),
+            ..Default::default()
         };
         let heard = engine
             .transcribe(&AudioSegment::new(samples, 0), &ctx)

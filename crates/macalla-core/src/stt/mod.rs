@@ -87,6 +87,13 @@ pub struct SttContext {
     pub terms: Vec<String>,
     /// BCP-47 tag, or `None` for automatic detection.
     pub language: Option<String>,
+    /// Ask the engine for its clean transcript, with fillers, repetitions and
+    /// false starts dropped by the model itself, instead of what was said
+    /// word for word. Off by default. Only an engine whose model offers the
+    /// choice reads it (Cohere Transcribe 2); the rest ignore it. Measured
+    /// 2026-12-09: it costs no time, and it can change a word as well as drop
+    /// one, which is why a person turns it on rather than it being on.
+    pub clean_transcript: bool,
 }
 
 /// One engine result. `is_final` distinguishes a volatile preview from a

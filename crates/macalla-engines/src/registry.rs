@@ -199,6 +199,17 @@ pub fn find(id: &str) -> Option<EngineInfo> {
     engines().into_iter().find(|e| e.id == id)
 }
 
+/// Whether an engine's model can give its own clean transcript, with
+/// fillers and repetitions dropped by the model, when
+/// [`SttContext::clean_transcript`](macalla_core::stt::SttContext) asks for
+/// it. In transcribe.cpp 0.6.0 only the Cohere Transcribe 2 family declares
+/// the feature, so a setting for it is shown for those engines and no others.
+pub fn offers_clean_transcript(id: &str) -> bool {
+    crate::models::catalogue()
+        .iter()
+        .any(|m| m.engine == id && m.family == crate::models::Family::CohereV2)
+}
+
 /// Open an engine, or say why not.
 pub fn open(id: &str, language: &str) -> Result<Box<dyn SttEngine>> {
     let Some(info) = find(id) else {
@@ -313,6 +324,15 @@ pub fn engine_step(language: &str) -> Option<macalla_core::onboarding::Step> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_cohere_engines_offer_a_clean_transcript() {
+        assert!(offers_clean_transcript("cohere-transcribe-2"));
+        assert!(offers_clean_transcript("cohere-transcribe-2-nano"));
+        for id in ["parakeet", "apple", "whisper", "no-such-engine"] {
+            assert!(!offers_clean_transcript(id), "{id}");
+        }
+    }
 
     #[test]
     fn an_installed_language_produces_no_engine_card() {

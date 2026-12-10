@@ -849,6 +849,55 @@ pub fn unload_choose(
     history.set_unload_choice(&value)
 }
 
+/// The clean-transcript switch on the Models page's In use card: whether the engine dictation
+/// uses offers one, whether it is on, and its words.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct CleanTranscriptView {
+    pub offered: bool,
+    pub on: bool,
+    pub label: &'static str,
+    pub about: &'static str,
+}
+
+/// Whether the local engine that writes the dictation offers the model's own
+/// clean transcript. A cloud provider writes the text when one is chosen, so
+/// the switch is not offered then.
+fn clean_transcript_offered(engine: Option<&str>, cloud_chosen: bool) -> bool {
+    !cloud_chosen
+        && registry::offers_clean_transcript(
+            engine.unwrap_or_else(|| registry::default_engine_id()),
+        )
+}
+
+/// The clean-transcript switch for the Models page's In use card.
+#[tauri::command]
+pub fn clean_transcript(
+    history: tauri::State<'_, crate::history::HistoryHandle>,
+) -> CleanTranscriptView {
+    CleanTranscriptView {
+        offered: clean_transcript_offered(
+            history.engine_choice().as_deref(),
+            history.cloud_choice().is_some(),
+        ),
+        on: history.clean_transcript_choice(),
+        label: crate::engine_words::CLEAN_TRANSCRIPT_LABEL,
+        about: crate::engine_words::CLEAN_TRANSCRIPT_ABOUT,
+    }
+}
+
+/// Turn the model's own clean transcript on or off. The session is rebuilt
+/// to pick it up, as an engine change is.
+#[tauri::command]
+pub fn clean_transcript_set(
+    history: tauri::State<'_, crate::history::HistoryHandle>,
+    dictator: tauri::State<'_, crate::dictation::Dictator>,
+    on: bool,
+) -> Result<(), CommandError> {
+    history.set_clean_transcript_choice(on)?;
+    dictator.send(crate::dictation::Command::SwitchEngine);
+    Ok(())
+}
+
 /// One provider, for the Models page's key list. Never carries the key
 /// itself -- `saved` is all a settings screen needs.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -1954,6 +2003,30 @@ pub fn pool_models(
 mod tests {
     use super::*;
     use macalla_platform::secrets::MemoryStore;
+
+    #[test]
+    fn the_clean_transcript_switch_is_offered_for_a_local_cohere_engine_only() {
+        assert!(clean_transcript_offered(
+            Some("cohere-transcribe-2-nano"),
+            false
+        ));
+        assert!(clean_transcript_offered(Some("cohere-transcribe-2"), false));
+        assert!(
+            !clean_transcript_offered(Some("cohere-transcribe-2"), true),
+            "a cloud provider writes the text then"
+        );
+        assert!(!clean_transcript_offered(Some("parakeet"), false));
+    }
+
+    #[test]
+    fn the_clean_transcript_choice_is_off_until_turned_on_and_remembered() {
+        let history = crate::history::HistoryHandle::in_memory_for_test();
+        assert!(!history.clean_transcript_choice());
+        history.set_clean_transcript_choice(true).unwrap();
+        assert!(history.clean_transcript_choice());
+        history.set_clean_transcript_choice(false).unwrap();
+        assert!(!history.clean_transcript_choice());
+    }
 
     fn row(value: &str, label: &str) -> MicrophoneRow {
         MicrophoneRow {

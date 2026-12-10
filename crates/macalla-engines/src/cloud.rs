@@ -708,6 +708,7 @@ mod tests {
         let ctx = SttContext {
             terms: vec!["Terragrunt".into(), "kubectl".into()],
             language: Some("en".into()),
+            ..Default::default()
         };
         let out = e.transcribe(&segment(), &ctx).unwrap();
         assert_eq!(out.text, "hello there");
@@ -740,6 +741,7 @@ mod tests {
         let ctx = SttContext {
             terms: vec!["Terragrunt".into()],
             language: Some("en".into()),
+            ..Default::default()
         };
         let out = e.transcribe(&segment(), &ctx).unwrap();
         assert_eq!(out.text, "hello there");
@@ -759,6 +761,7 @@ mod tests {
         let ctx = SttContext {
             terms: vec!["bad\nterm".into(), "goodterm".into()],
             language: None,
+            ..Default::default()
         };
         e.transcribe(&segment(), &ctx).unwrap();
 
@@ -794,6 +797,7 @@ mod tests {
         let ctx = SttContext {
             terms,
             language: None,
+            ..Default::default()
         };
         e.transcribe(&segment(), &ctx).unwrap();
 
@@ -815,6 +819,7 @@ mod tests {
         let ctx = SttContext {
             terms: vec!["bad\r\nterm".into()],
             language: None,
+            ..Default::default()
         };
         e.transcribe(&segment(), &ctx).unwrap();
 
@@ -831,6 +836,7 @@ mod tests {
         let ctx = SttContext {
             terms: vec![],
             language: Some("es".into()),
+            ..Default::default()
         };
         e.transcribe(&segment(), &ctx).unwrap();
         let (_, sent) = server.join().unwrap();
@@ -848,6 +854,7 @@ mod tests {
         let ctx = SttContext {
             terms: vec![],
             language: Some("es-ES".into()),
+            ..Default::default()
         };
         let out = e.transcribe(&segment(), &ctx).unwrap();
         assert_eq!(out.text, "hola");
@@ -894,6 +901,7 @@ mod tests {
         let ctx = SttContext {
             terms: vec![],
             language: Some("en-GB".into()),
+            ..Default::default()
         };
         e.transcribe(&segment(), &ctx).unwrap();
         let (_, sent) = server.join().unwrap();
@@ -991,6 +999,7 @@ mod tests {
         let ctx = SttContext {
             terms: vec![],
             language: Some("en".into()),
+            ..Default::default()
         };
         let err = e.transcribe(&segment(), &ctx).unwrap_err();
         assert!(!err.to_string().contains("sk-super-secret-key"), "{err}");
@@ -1004,6 +1013,7 @@ mod tests {
         let ctx = SttContext {
             terms: vec![],
             language: Some("en".into()),
+            ..Default::default()
         };
         let err = e.transcribe(&segment(), &ctx).unwrap_err();
         assert!(err.to_string().contains("no text"), "{err}");
@@ -1018,6 +1028,7 @@ mod tests {
         let ctx = SttContext {
             terms: vec![],
             language: Some("en".into()),
+            ..Default::default()
         };
         let err = e.transcribe(&segment(), &ctx).unwrap_err();
         assert!(err.to_string().contains("more than"), "{err}");
@@ -1085,6 +1096,7 @@ mod tests {
         let ctx = SttContext {
             terms: vec![],
             language: Some("en".into()),
+            ..Default::default()
         };
         let err = e.transcribe(&segment(), &ctx).unwrap_err();
         assert!(err.to_string().contains("more than"), "{err}");

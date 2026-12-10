@@ -67,6 +67,8 @@ pub fn run() {
             commands::microphone_choose,
             commands::unload_choice,
             commands::unload_choose,
+            commands::clean_transcript,
+            commands::clean_transcript_set,
             commands::about,
             commands::licenses,
             commands::dictionary_info,

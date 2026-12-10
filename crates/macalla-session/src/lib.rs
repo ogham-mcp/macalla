@@ -348,6 +348,11 @@ pub struct Config {
     /// which it is until the person turns it on. None building does not stop
     /// the session; see [`Session::cleanup_error`].
     pub cleanup: Vec<choice::EnhancerChoice>,
+    /// Ask the engine for its own clean transcript, where its model offers
+    /// one; see [`SttContext::clean_transcript`]. Off unless the person
+    /// turns it on, and ignored by an engine without the choice. Which
+    /// engines have it: [`macalla_engines::registry::offers_clean_transcript`].
+    pub clean_transcript: bool,
 }
 
 impl Default for Config {
@@ -361,6 +366,7 @@ impl Default for Config {
             max_duration: Duration::from_secs(300),
             vad_gate: true,
             cleanup: Vec::new(),
+            clean_transcript: false,
         }
     }
 }
@@ -1118,6 +1124,7 @@ impl Session {
         config: Config,
     ) -> Self {
         let language = config.language;
+        let clean_transcript = config.clean_transcript;
         // Before `engine` is moved into the Arc below: its id is kept so an
         // unloaded engine can be rebuilt by id.
         let local_id = engine.id();
@@ -1130,6 +1137,7 @@ impl Session {
                 context: SttContext {
                     terms,
                     language: Some(language.clone()),
+                    clean_transcript,
                 },
             }
         });
@@ -1140,6 +1148,7 @@ impl Session {
             context: SttContext {
                 terms,
                 language: Some(language),
+                clean_transcript,
             },
             cloud,
             cloud_wait: Wait {
@@ -3681,6 +3690,23 @@ mod tests {
             ..EngineCaps::batch()
         }));
         assert!(plain.context().terms.is_empty());
+    }
+
+    #[test]
+    fn the_clean_transcript_reaches_the_engine_only_when_turned_on() {
+        let off = session(FakeEngine::new(EngineCaps::batch()));
+        assert!(!off.context().clean_transcript, "off unless turned on");
+
+        let on = Session::with_engine(
+            Box::new(FakeEngine::new(EngineCaps::batch())),
+            seed(),
+            "seed",
+            Config {
+                clean_transcript: true,
+                ..Config::default()
+            },
+        );
+        assert!(on.context().clean_transcript);
     }
 
     #[test]

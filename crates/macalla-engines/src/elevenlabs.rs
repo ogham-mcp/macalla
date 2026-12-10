@@ -18,8 +18,12 @@
 //!
 //! - `POST https://api.elevenlabs.io/v1/speech-to-text`, `multipart/form-data`,
 //!   the key in the `xi-api-key` header. `model_id` is required; this module
-//!   defaults to `scribe_v2`, the batch model (`scribe_v2_realtime` is the
-//!   live one and out of scope here).
+//!   defaults to `scribe_v3`, the batch model (`scribe_v3_live` is the live
+//!   one and out of scope here). Scribe v3 replaced `scribe_v2` as the
+//!   default on 2026-12-10: ElevenLabs' models page calls it the successor,
+//!   "Existing request parameters work without changes", and its pricing
+//!   page lists both at $0.20 an hour; `scribe_v2` "remains available"
+//!   through [`ElevenLabsEngine::with_model`].
 //! - The audio goes out as `file_format=pcm_s16le_16` -- raw 16-bit
 //!   little-endian PCM at 16 kHz mono, no container -- because the docs say
 //!   its latency is lower than an encoded file's, and
@@ -40,7 +44,7 @@
 //!   words, or contains any of `< > { } [ ] \`, which the docs say are not
 //!   supported. A term goes out trimmed; a line break inside one is
 //!   stripped, as every multipart value's is. No `keyterms` part goes out at
-//!   all when none survive, since sending any adds a 20% surcharge.
+//!   all when none survive, since sending any adds a surcharge (see elevenlabs.io/pricing/api).
 //! - A 200 reply is JSON with a required `text`; a 200 without it, or a 202
 //!   (webhook accepted -- this module never sets `webhook`), is an error.
 //! - Error bodies are not documented beyond a 422's
@@ -55,7 +59,7 @@ use macalla_core::{Error, Result};
 use std::time::Duration;
 
 const ENGINE_ID: &str = "cloud-elevenlabs";
-const DEFAULT_MODEL: &str = "scribe_v2";
+const DEFAULT_MODEL: &str = "scribe_v3";
 const API_URL: &str = "https://api.elevenlabs.io/v1/speech-to-text";
 
 /// Macalla's own cap, not ElevenLabs' documented 1,000: the docs say more
@@ -101,7 +105,7 @@ impl ElevenLabsEngine {
         }
     }
 
-    /// Choose the model explicitly. Defaults to `scribe_v2`.
+    /// Choose the model explicitly. Defaults to `scribe_v3`.
     pub fn with_model(mut self, model: impl Into<String>) -> Self {
         self.model = Some(model.into());
         self
@@ -384,6 +388,7 @@ mod tests {
         let ctx = SttContext {
             terms: vec![],
             language: None,
+            ..Default::default()
         };
         let out = e.transcribe(&segment(), &ctx).unwrap();
         assert_eq!(out.text, "hello there");
@@ -396,7 +401,7 @@ mod tests {
         assert!(!head.contains("authorization:"), "{head}");
         let body = body_text(&sent);
         assert!(
-            body.contains("name=\"model_id\"\r\n\r\nscribe_v2"),
+            body.contains("name=\"model_id\"\r\n\r\nscribe_v3\r\n"),
             "{body}"
         );
         assert!(
@@ -432,7 +437,7 @@ mod tests {
             body.contains("name=\"model_id\"\r\n\r\nscribe_v2_experimental"),
             "{body}"
         );
-        assert!(!body.contains("scribe_v2\r\n"), "{body}");
+        assert!(!body.contains("scribe_v3\r\n"), "{body}");
     }
 
     #[test]
@@ -442,6 +447,7 @@ mod tests {
         let ctx = SttContext {
             terms: vec![],
             language: Some("fr-FR".into()),
+            ..Default::default()
         };
         e.transcribe(&segment(), &ctx).unwrap();
         let (_, sent) = server.join().unwrap();
@@ -489,6 +495,7 @@ mod tests {
                 "  kubectl  ".into(),
             ],
             language: None,
+            ..Default::default()
         };
         e.transcribe(&segment(), &ctx).unwrap();
 
@@ -515,6 +522,7 @@ mod tests {
         let ctx = SttContext {
             terms,
             language: None,
+            ..Default::default()
         };
         e.transcribe(&segment(), &ctx).unwrap();
 
@@ -535,6 +543,7 @@ mod tests {
         let ctx = SttContext {
             terms: vec!["pg\r\nvector".into()],
             language: None,
+            ..Default::default()
         };
         e.transcribe(&segment(), &ctx).unwrap();
         let (_, sent) = server.join().unwrap();
@@ -553,6 +562,7 @@ mod tests {
         let ctx = SttContext {
             terms: vec![],
             language: Some("  ".into()),
+            ..Default::default()
         };
         e.transcribe(&segment(), &ctx).unwrap();
         let (_, sent) = server.join().unwrap();

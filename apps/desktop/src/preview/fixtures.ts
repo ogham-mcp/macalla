@@ -25,6 +25,7 @@ import type {
   ProviderKeysView,
   RetentionView,
   UnloadView,
+  CleanTranscriptView,
   RunningLive,
   RunningSummary,
   ShortcutView,
@@ -263,6 +264,14 @@ export const FIXTURE_UNLOAD = {
     { value: "indefinite", label: "Keep loaded" },
   ],
 } satisfies UnloadView;
+
+export const FIXTURE_CLEAN_TRANSCRIPT: CleanTranscriptView = {
+  offered: true,
+  on: false,
+  label: "Let the model remove filler words",
+  about:
+    "This engine can leave out um, uh and repeated words as it writes. It can also change a word you said, so it is off until you turn it on.",
+};
 
 export const FIXTURE_INPUT_DEVICE = "MacBook Pro Microphone";
 

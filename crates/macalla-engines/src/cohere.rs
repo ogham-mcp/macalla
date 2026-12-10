@@ -36,7 +36,9 @@ impl CohereEngine {
 }
 
 /// What a run asks of the model: the language when it speaks the one given,
-/// and detection otherwise. No vocabulary, which it does not take.
+/// and detection otherwise; its clean transcript when the person turned that
+/// on, and otherwise the model's default, which is verbatim. No vocabulary,
+/// which it does not take.
 fn options(spec: &ModelSpec, ctx: &SttContext) -> transcribe_cpp::RunOptions {
     transcribe_cpp::RunOptions {
         language: ctx
@@ -44,6 +46,11 @@ fn options(spec: &ModelSpec, ctx: &SttContext) -> transcribe_cpp::RunOptions {
             .as_deref()
             .and_then(|l| spec.language_for(l))
             .map(str::to_string),
+        transcript_style: if ctx.clean_transcript {
+            transcribe_cpp::TranscriptStyle::Clean
+        } else {
+            transcribe_cpp::TranscriptStyle::Default
+        },
         ..Default::default()
     }
 }
@@ -133,5 +140,27 @@ mod tests {
         assert!(options(&COHERE_TRANSCRIBE_2, &SttContext::default())
             .vocabulary
             .is_empty());
+    }
+    #[test]
+    fn the_clean_transcript_is_asked_for_only_when_turned_on() {
+        let style = |clean_transcript| {
+            options(
+                &COHERE_TRANSCRIBE_2_NANO,
+                &SttContext {
+                    clean_transcript,
+                    ..Default::default()
+                },
+            )
+            .transcript_style
+        };
+        // Off leaves the model's own default, which for Cohere is verbatim.
+        assert!(matches!(
+            style(false),
+            transcribe_cpp::TranscriptStyle::Default
+        ));
+        assert!(matches!(
+            style(true),
+            transcribe_cpp::TranscriptStyle::Clean
+        ));
     }
 }

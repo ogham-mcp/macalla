@@ -71,7 +71,7 @@ tauri-plugin-single-instance = "2.5"
 macalla-platform = { workspace = true, features = ["hotkey"] }
 # Showing the overlay without taking focus (`src/overlay_windows.rs`). The
 # version the platform crate and Tauri already pull in, so no new package.
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 macalla-platform = { workspace = true, features = ["hotkey"] }

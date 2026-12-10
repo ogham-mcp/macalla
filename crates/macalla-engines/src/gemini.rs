@@ -597,6 +597,7 @@ mod tests {
         let ctx = SttContext {
             terms: vec![],
             language: Some("en-GB".into()),
+            ..Default::default()
         };
         let out = e.transcribe(&segment(), &ctx).unwrap();
         assert_eq!(out.text, "hello there");
@@ -708,6 +709,7 @@ mod tests {
         let ctx = SttContext {
             terms,
             language: None,
+            ..Default::default()
         };
         e.transcribe(&segment(), &ctx).unwrap();
 

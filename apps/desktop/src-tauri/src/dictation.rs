@@ -3580,6 +3580,9 @@ fn run(
         // The chosen cleanup, or none. Read again on every switch, like the
         // engine.
         cleanup: cleanup_config(&history),
+        // The model's own clean transcript, off until turned on. Read again
+        // on every switch, like the engine.
+        clean_transcript: history.clean_transcript_choice(),
         ..Config::default()
     };
     // The real keychain, read once: every call in this loop reads a fresh
@@ -3630,6 +3633,7 @@ fn run(
             config.engine = history.engine_choice();
             config.cloud = cloud_config(&history);
             config.cleanup = cleanup_config(&history);
+            config.clean_transcript = history.clean_transcript_choice();
             // A held recording stays until the next dictation, and a rebuild
             // is not one: it goes to the new session, so Send again after a
             // corrected key sends it with that key.

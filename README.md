@@ -5,94 +5,132 @@
 Hold a key, say what you want to write, and let go. Your words appear wherever
 you were typing: an email, a document, a chat, a terminal.
 
-Macalla runs on your Mac. Your words stay on it unless you turn on something
-that sends them, and audio is never saved. There is no account to make and
-nothing to pay; the cloud services you can choose to add use your own key with
-that provider. It is open source, under the MIT licence.
+Macalla runs on your computer: a Mac, or a Windows PC in beta. Your words stay
+on it unless you turn on something that sends them. Audio is never saved.
+There is no account to make and nothing to pay. If you add a cloud service, it
+uses your own key with that provider. Macalla is open source, under the MIT
+licence.
 
 *Macalla* is Irish for echo, literally "son of a cliff". Say it "mah-KAL-uh",
 with the stress in the middle.
 
 ## Install
 
-This first release is for Macs with Apple silicon, the M1 chip or newer, on
-macOS 26 or 27, the two versions it has been tested on. It does not open on
-earlier versions of macOS. Not sure what your Mac has? Open the Apple menu and
-choose **About This Mac**: it names the chip and the macOS version.
-Windows is in beta. Linux is on its way.
+### Mac
 
-1. **Download** `Macalla_0.1.0_aarch64.dmg`, about 8 MB, from the
-   [releases page](https://github.com/ogham-mcp/macalla/releases) or from
-   [macalla.dev](https://macalla.dev).
-2. **Open the file.** A window shows Macalla next to your Applications folder.
-   Drag Macalla onto Applications.
-3. **Open Macalla** from Applications. The first time, your Mac checks that it
-   came from a known developer, and may ask whether you want to open an app
-   from the internet. Choose **Open**. Macalla is signed and notarised by Apple.
+Macalla needs a Mac with Apple silicon (the M1 chip or newer) and macOS 26 or
+27. These are the two versions it was tested on. It does not open on earlier
+versions of macOS. To see the chip and the macOS version, open the Apple menu
+and choose **About This Mac**.
 
-That is the whole install. Macalla does not update itself: a new version is a
-new download, installed the same way.
+1. Download
+   [`Macalla_aarch64.dmg`](https://github.com/ogham-mcp/macalla/releases/latest/download/Macalla_aarch64.dmg),
+   about 10 MB. The
+   [releases page](https://github.com/ogham-mcp/macalla/releases) and
+   [macalla.dev](https://macalla.dev) have the same file.
+2. Open the file. A window shows Macalla next to your Applications folder.
+3. Drag Macalla onto Applications.
+4. Open Macalla from Applications.
+5. If macOS asks whether you want to open an app from the internet, choose
+   **Open**.
 
-If you use [Homebrew](https://brew.sh), this does the same in one line, and
-`brew upgrade` fetches a new version when there is one:
+Macalla is signed and notarised by Apple, so macOS can check where it came
+from. Macalla does not update itself. To install a new version, do the steps
+again.
+
+If you use [Homebrew](https://brew.sh), install Macalla with this command:
 
 ```sh
 brew install --cask ogham-mcp/tap/macalla
 ```
 
-### Three permissions
+To get a new version with Homebrew, use `brew upgrade --cask macalla`.
 
-When Macalla first opens, a checklist walks you through three macOS
-permissions. Each is a setting only you can turn on, and each has one job:
+### Windows (beta)
+
+Macalla needs 64-bit Windows 10 or 11. The Windows version is a beta. It was
+tested on one PC: Windows 10 Pro on an AMD Ryzen 5 1600. Nobody has tried it
+on Windows 11 yet.
+
+1. Download
+   [`Macalla_x64-setup.exe`](https://github.com/ogham-mcp/macalla/releases/latest/download/Macalla_x64-setup.exe),
+   about 7 MB, from the
+   [releases page](https://github.com/ogham-mcp/macalla/releases).
+2. Open the file. The installer is not signed yet, so Windows shows
+   "Windows protected your PC".
+3. Choose **More info**, then choose **Run anyway**.
+4. Follow the installer. It installs Macalla for your account only. It does
+   not ask for an administrator password. If Macalla is open, the installer
+   offers to close it first.
+5. Open Macalla from the Start menu. The first time, Macalla downloads its
+   speech model, Parakeet. This download is about 740 MB.
+
+### Check the download (optional)
+
+Each release has a file named `SHA256SUMS.txt`. It contains the SHA-256 hash
+of each installer. Use it to make sure that your file is the same as the
+released file.
+
+1. Download `SHA256SUMS.txt` from the
+   [releases page](https://github.com/ogham-mcp/macalla/releases) into the
+   folder that has the installer.
+2. On a Mac, open Terminal in that folder and type this command:
+
+   ```sh
+   shasum -a 256 -c SHA256SUMS.txt --ignore-missing
+   ```
+
+   The result must show `OK` after the file name.
+3. On Windows, open PowerShell in that folder and type this command:
+
+   ```powershell
+   Get-FileHash .\Macalla_x64-setup.exe
+   ```
+
+   The hash must be the same as the hash for `Macalla_x64-setup.exe` in
+   `SHA256SUMS.txt`. Capital and small letters are the same.
+
+### Three permissions on a Mac
+
+When Macalla opens for the first time, a checklist shows three macOS
+permissions. Only you can turn them on. Each permission has one job:
 
 - **Microphone**, to hear you.
-- **Input Monitoring**, to notice when you hold the shortcut.
+- **Input Monitoring**, to know when you hold the shortcut.
 - **Accessibility**, to paste into other apps.
 
-macOS asks for some of them and opens System Settings for others; the
-checklist says which, and ticks each one as it lands. If you turned one down,
-macOS will not ask again on its own: turn it on in System Settings, in the pane
-the checklist names. If holding the shortcut does nothing once all three are
-ticked, quit Macalla from its menu bar icon and open it again.
+macOS asks for some permissions. For the others, it opens System Settings. The
+checklist tells you which, and ticks each permission when it is on.
+
+If you turned a permission down, macOS does not ask again. Turn it on in
+System Settings, in the pane that the checklist names.
+
+If all three permissions are ticked and the shortcut does nothing, quit
+Macalla from its menu bar icon. Then open Macalla again.
 
 ### Your first dictation
 
 1. Put the cursor where you want the text.
-2. Hold **Right Option** (the default; change it on the Shortcut card) and speak.
-3. Let go. The text is pasted where the cursor is.
+2. Hold the shortcut: **Right Option** on a Mac, **Right Ctrl** on Windows.
+3. Speak.
+4. Let go. Macalla pastes the text where the cursor is.
 
-To throw a dictation away before it is pasted, press **Esc** twice in a row,
-or click the **×** on the overlay at the bottom of the screen. Nothing is
-pasted and nothing is kept.
+To change the shortcut, open Macalla's settings and use the **Shortcut** card.
 
-Afterwards Macalla waits in the menu bar. Its icon starts and stops a
-dictation, picks a microphone, and opens settings and History. To have it
-start when you log in, turn on **Open Macalla when you log in** on the
-**General** card, at the bottom of the settings.
+To discard a dictation before Macalla pastes it, press **Esc** twice in a
+row. You can also click the **×** on the overlay at the bottom of the screen.
+Macalla pastes nothing and keeps nothing.
 
-[How to use Macalla](docs/using-macalla.md) covers the rest: the dictionary,
-Enhancement, History, and transcribing files and meetings. If something looks
-wrong, [Known behaviours](docs/known-behaviours.md) lists what you may notice,
-why it happens and what to do.
+After a dictation, Macalla waits in the menu bar (on Windows, in the system
+tray). Use its icon to start or
+stop a dictation, choose a microphone, and open the settings or History. To
+start Macalla when you log in, open the settings and turn on **Open Macalla
+when you log in** on the **General** card.
 
-### Windows
-
-The Windows version is a beta. It has been tested on one PC: Windows 10 Pro
-on an AMD Ryzen 5 1600. It needs 64-bit Windows 10 or 11. Nobody has tried
-it on Windows 11 yet.
-
-1. **Download** `Macalla_0.2.6_x64-setup.exe`, about 7 MB, from the
-   [releases page](https://github.com/ogham-mcp/macalla/releases).
-2. **Open the file.** The installer is not signed yet, so Windows shows
-   "Windows protected your PC". Choose **More info**, then **Run anyway**.
-3. **Follow the installer.** It installs for your account only and does not
-   ask for an administrator password. If Macalla is already running, the
-   installer offers to close it first.
-4. **Open Macalla** from the Start menu. The first time, it downloads its
-   speech model, Parakeet, about 740 MB.
-
-Hold Right Ctrl, speak, and let go. To use another key, open Macalla's
-settings and change it on the Shortcut card.
+[How to use Macalla](docs/using-macalla.md) tells you about the rest: the
+dictionary, Enhancement, History, and how to transcribe files and meetings. If
+something looks wrong, read [Known behaviours](docs/known-behaviours.md). It
+lists what you may see, why it happens and what to do.
 
 ## Why another dictation app
 
@@ -165,7 +203,7 @@ toward everyday ones — and each mishears what the other gets right. Read
 | | |
 |---|---|
 | Dictation on macOS: global shortcut, paste, History | done |
-| Engines: Apple Speech on macOS; Parakeet, Whisper and Nemotron models, fetched on demand, on every platform | done |
+| Engines: Apple Speech on macOS; Parakeet, Whisper, Nemotron and Cohere Transcribe 2 models, fetched on demand, on every platform | done |
 | Dictionary and rule-based tidying | done |
 | Cloud transcription, opt-in, with your own key | done |
 | Enhancement: Apple Intelligence or your own server | done |
@@ -278,6 +316,8 @@ The app offers these engines:
 | Nemotron 3.5 ASR Streaming 0.6B | downloaded model, shows words while you speak |
 | Whisper small.en and medium.en | downloaded models, English |
 | Whisper medium | downloaded model, many languages |
+| Cohere Transcribe 2 Nano | downloaded model, 527 MB, 14 languages |
+| Cohere Transcribe 2 | downloaded model, 2352 MB, 14 languages |
 
 Whisper large-v3-turbo, and Moonshine, a smaller model for older or low-end
 hardware, may come later.
@@ -318,6 +358,7 @@ obligations in [`MODELS.md`](MODELS.md). Models and model weights Macalla uses:
 | Parakeet TDT 0.6B v3 | CC-BY-4.0, attribution required |
 | Nemotron 3.5 ASR streaming 0.6B | OpenMDW-1.1 |
 | Whisper small.en, medium.en and medium | Apache-2.0, as the Hugging Face cards for these files and for OpenAI's originals declare (OpenAI's GitHub repository is MIT) |
+| Cohere Transcribe 2 and Cohere Transcribe 2 Nano | Apache-2.0 |
 | earshot 1.2.2, voice activity detection | MIT OR Apache-2.0 |
 
 ---

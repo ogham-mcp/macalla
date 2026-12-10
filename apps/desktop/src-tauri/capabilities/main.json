@@ -18,6 +18,8 @@
     "allow-microphone-choose",
     "allow-unload-choice",
     "allow-unload-choose",
+    "allow-clean-transcript",
+    "allow-clean-transcript-set",
     "allow-about",
     "allow-licenses",
     "allow-dictionary-info",

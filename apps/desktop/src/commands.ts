@@ -426,6 +426,25 @@ export function unloadChoose(value: string): Promise<void> {
   return invoke("unload_choose", { value });
 }
 
+/** Mirrors `src-tauri::commands::CleanTranscriptView`: the Engine card's
+ * switch for the model's own clean transcript. */
+export interface CleanTranscriptView {
+  offered: boolean;
+  on: boolean;
+  label: string;
+  about: string;
+}
+
+/** Whether the chosen engine offers a clean transcript, and whether it is on. */
+export function cleanTranscript(): Promise<CleanTranscriptView> {
+  return invoke("clean_transcript");
+}
+
+/** Turn the model's own clean transcript on or off. */
+export function cleanTranscriptSet(on: boolean): Promise<void> {
+  return invoke("clean_transcript_set", { on });
+}
+
 /** Mirrors `src-tauri::dictionary::DictionaryInfo`. */
 export interface DictionaryInfo {
   path: string;

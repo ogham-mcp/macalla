@@ -57,6 +57,12 @@ struct Cli {
     #[arg(long, global = true)]
     engine: Option<String>,
 
+    /// Ask the model for its own clean transcript, without um, uh and
+    /// repeated words. Only Cohere Transcribe 2 offers it, and it can change
+    /// a word too; other engines ignore it.
+    #[arg(long, global = true)]
+    clean_transcript: bool,
+
     /// Where model files live. Defaults to $MACALLA_MODELS_DIR, then the OS
     /// data directory (~/Library/Application Support/Macalla/models on macOS).
     #[arg(long, global = true)]
@@ -949,6 +955,7 @@ fn config(cli: &Cli, language: &str, device: Option<&str>, timeout: Option<u64>)
         // No flag chooses cleanup for a dictation; `macalla enhance` is where
         // a provider is tried.
         cleanup: Vec::new(),
+        clean_transcript: cli.clean_transcript,
     }
 }
 
@@ -3549,6 +3556,17 @@ mod tests {
         assert_eq!(why(false), Some(NotTranscribed::NoFfmpeg));
         assert_eq!(why(true), Some(NotTranscribed::Undecodable));
         assert_eq!(std::fs::read_dir(&out).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn the_clean_transcript_flag_reaches_the_session_and_is_off_without_it() {
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from([&["macalla", "transcribe"], args].concat()).unwrap()
+        };
+        let with = parse(&["a.wav", "--clean-transcript"]);
+        assert!(config(&with, "en-GB", None, None).clean_transcript);
+        let without = parse(&["a.wav"]);
+        assert!(!config(&without, "en-GB", None, None).clean_transcript);
     }
 
     #[test]

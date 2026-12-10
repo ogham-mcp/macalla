@@ -15,6 +15,7 @@ import {
   FIXTURE_HISTORY,
   FIXTURE_HISTORY_RETENTION,
   FIXTURE_UNLOAD,
+  FIXTURE_CLEAN_TRANSCRIPT,
   FIXTURE_INPUT_DEVICE,
   FIXTURE_MEETING_BATCH,
   FIXTURE_MEETING_CURRENT,
@@ -217,6 +218,14 @@ mockIPC((cmd, payload) => {
       return FIXTURE_UNLOAD;
     case "unload_choose":
       FIXTURE_UNLOAD.current = (payload as { value: string }).value;
+      return undefined;
+
+    // EngineCard's clean-transcript switch.
+    case "clean_transcript":
+      // A copy, as a real invoke returns a fresh object each time.
+      return { ...FIXTURE_CLEAN_TRANSCRIPT };
+    case "clean_transcript_set":
+      FIXTURE_CLEAN_TRANSCRIPT.on = (payload as { on: boolean }).on;
       return undefined;
 
     // MicrophoneCard.
