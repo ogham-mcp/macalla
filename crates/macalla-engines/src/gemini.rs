@@ -35,7 +35,7 @@
 use crate::cloud::encode_wav;
 use macalla_core::audio::AudioSegment;
 use macalla_core::stt::{EngineCaps, SttContext, SttEngine, SttStream, Transcript};
-use macalla_core::{Error, Result};
+use macalla_core::{CloudReason, Error, Result};
 use std::time::Duration;
 
 const ENGINE_ID: &str = "cloud-gemini";
@@ -128,6 +128,15 @@ impl GeminiEngine {
         }
     }
 
+    /// A request that went out, or tried to, and brought back no transcript.
+    fn failed(&self, reason: CloudReason, message: String) -> Error {
+        Error::Cloud {
+            engine: ENGINE_ID,
+            reason,
+            message,
+        }
+    }
+
     /// The upload URL the Files API handed back is the one value in this
     /// whole flow that comes from the network rather than from this file
     /// (verified fact 3), so it is the one place a redirect could send the
@@ -183,8 +192,14 @@ impl GeminiEngine {
             .header("x-goog-api-key", &self.key)
             .header("Content-Type", "application/json")
             .send(body)
-            .map_err(|e| self.error(format!("transcribing: {e}")))?;
-        check_status(&mut resp, "transcribing").map_err(|reason| self.error(reason))?;
+            .map_err(|e| {
+                self.failed(
+                    crate::cloud_failure::from_transport(&e),
+                    format!("transcribing: {e}"),
+                )
+            })?;
+        check_status(&mut resp, "transcribing")
+            .map_err(|(reason, why)| self.failed(reason, why))?;
         // `.reader()` decodes gzip/brotli before read_capped ever sees a
         // byte -- see crate::cloud::TRANSCRIPTION_REPLY_LIMIT's doc.
         let reader = resp.body_mut().with_config().reader();
@@ -192,8 +207,14 @@ impl GeminiEngine {
             reader,
             crate::cloud::TRANSCRIPTION_REPLY_LIMIT,
         )
-        .map_err(|e| self.error(format!("reading the transcription reply: {e}")))?;
-        reply_text(&raw).ok_or_else(|| self.error("the reply had no text in it".into()))
+        .map_err(|e| {
+            self.failed(
+                CloudReason::BadReply,
+                format!("reading the transcription reply: {e}"),
+            )
+        })?;
+        reply_text(&raw)
+            .ok_or_else(|| self.failed(CloudReason::BadReply, "the reply had no text in it".into()))
     }
 }
 
@@ -259,9 +280,14 @@ impl SttEngine for GeminiEngine {
             .header("X-Goog-Upload-Header-Content-Type", "audio/wav")
             .header("Content-Type", "application/json")
             .send(start_body)
-            .map_err(|e| self.error(format!("starting the upload: {e}")))?;
+            .map_err(|e| {
+                self.failed(
+                    crate::cloud_failure::from_transport(&e),
+                    format!("starting the upload: {e}"),
+                )
+            })?;
         check_status(&mut start_resp, "starting the upload")
-            .map_err(|reason| self.error(reason))?;
+            .map_err(|(reason, why)| self.failed(reason, why))?;
         // Header names are compared case-insensitively: `http::HeaderMap`
         // does this for every lookup, which is what verified fact 2 asks for.
         let upload_url = start_resp
@@ -270,7 +296,10 @@ impl SttEngine for GeminiEngine {
             .and_then(|v| v.to_str().ok())
             .map(str::to_string)
             .ok_or_else(|| {
-                self.error("the Files API did not return an upload URL; nothing was sent".into())
+                self.failed(
+                    CloudReason::BadReply,
+                    "the Files API did not return an upload URL; nothing was sent".into(),
+                )
             })?;
         let upload_url = self.checked_upload_url(&upload_url)?;
 
@@ -281,28 +310,52 @@ impl SttEngine for GeminiEngine {
             .header("X-Goog-Upload-Offset", "0")
             .header("X-Goog-Upload-Command", "upload, finalize")
             .send(wav)
-            .map_err(|e| self.error(format!("uploading the audio: {e}")))?;
+            .map_err(|e| {
+                self.failed(
+                    crate::cloud_failure::from_transport(&e),
+                    format!("uploading the audio: {e}"),
+                )
+            })?;
         check_status(&mut upload_resp, "uploading the audio")
-            .map_err(|reason| self.error(reason))?;
+            .map_err(|(reason, why)| self.failed(reason, why))?;
         // `.reader()` decodes gzip/brotli before read_capped ever sees a
         // byte -- see SMALL_JSON_REPLY_LIMIT's doc.
         let reader = upload_resp.body_mut().with_config().reader();
         let upload_raw = macalla_core::bounded_read::read_capped(reader, SMALL_JSON_REPLY_LIMIT)
-            .map_err(|e| self.error(format!("reading the upload reply: {e}")))?;
-        let file: serde_json::Value = serde_json::from_str(&upload_raw)
-            .map_err(|e| self.error(format!("the upload reply was not JSON: {e}")))?;
+            .map_err(|e| {
+                self.failed(
+                    CloudReason::BadReply,
+                    format!("reading the upload reply: {e}"),
+                )
+            })?;
+        let file: serde_json::Value = serde_json::from_str(&upload_raw).map_err(|e| {
+            self.failed(
+                CloudReason::BadReply,
+                format!("the upload reply was not JSON: {e}"),
+            )
+        })?;
         let file_uri = file
             .get("file")
             .and_then(|f| f.get("uri"))
             .and_then(|v| v.as_str())
             .map(str::to_string)
-            .ok_or_else(|| self.error("the upload reply had no file.uri".into()))?;
+            .ok_or_else(|| {
+                self.failed(
+                    CloudReason::BadReply,
+                    "the upload reply had no file.uri".into(),
+                )
+            })?;
         let file_name = file
             .get("file")
             .and_then(|f| f.get("name"))
             .and_then(|v| v.as_str())
             .map(str::to_string)
-            .ok_or_else(|| self.error("the upload reply had no file.name".into()))?;
+            .ok_or_else(|| {
+                self.failed(
+                    CloudReason::BadReply,
+                    "the upload reply had no file.name".into(),
+                )
+            })?;
 
         // 3. Transcribe by URI. The file is deleted whether this succeeds or
         // fails (verified fact 8).
@@ -408,7 +461,7 @@ fn error_message(status: u16, raw: &str) -> String {
 fn check_status(
     resp: &mut ureq::http::Response<ureq::Body>,
     doing: &str,
-) -> std::result::Result<(), String> {
+) -> std::result::Result<(), (CloudReason, String)> {
     let status = resp.status();
     if status.is_success() {
         return Ok(());
@@ -418,7 +471,10 @@ fn check_status(
     let reader = resp.body_mut().with_config().reader();
     let raw =
         macalla_core::bounded_read::read_capped(reader, SMALL_JSON_REPLY_LIMIT).unwrap_or_default();
-    Err(format!("{doing}: {}", error_message(status.as_u16(), &raw)))
+    Err((
+        crate::cloud_failure::from_status(status.as_u16(), &raw),
+        format!("{doing}: {}", error_message(status.as_u16(), &raw)),
+    ))
 }
 
 /// The production rule for a Files API upload URL (verified fact 3): `https`,
@@ -811,6 +867,37 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_upload_says_why_in_its_reason() {
+        // Google's troubleshooting page: 403 PERMISSION_DENIED for a blocked
+        // key or an unverified project.
+        let (listener, address) = bind();
+        let canned = vec![Canned {
+            status: "403 Forbidden",
+            headers: vec![],
+            body: serde_json::json!({
+                "error": { "code": 403, "message": "Your API key was reported as leaked.", "status": "PERMISSION_DENIED" }
+            })
+            .to_string(),
+        }];
+        let server = serve(listener, canned);
+        let e = GeminiEngine::for_test("gk".into(), &address);
+        let err = e
+            .transcribe(&segment(), &SttContext::default())
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::Cloud {
+                    reason: macalla_core::CloudReason::AccountRefused,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
     fn the_file_is_deleted_after_a_failed_transcription_and_googles_message_is_surfaced() {
         let (listener, address) = bind();
         let upload_url = format!("{address}/upload-bytes");
@@ -838,6 +925,16 @@ mod tests {
             "{err}"
         );
         assert!(!err.to_string().contains("gk-super-secret"), "{err}");
+        assert!(
+            matches!(
+                err,
+                Error::Cloud {
+                    reason: macalla_core::CloudReason::Refused,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
 
         let recorded = server.join().unwrap();
         assert_eq!(

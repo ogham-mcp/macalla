@@ -370,6 +370,7 @@ const FIXTURE_TRANSCRIPTION_OPTIONS = [
     chosen: true,
     model: null,
     measured_words_wrong: [3, 2, 4],
+    models: [],
   },
   {
     source: "local",
@@ -382,6 +383,7 @@ const FIXTURE_TRANSCRIPTION_OPTIONS = [
     chosen: false,
     model: "parakeet-tdt-0.6b-v3",
     measured_words_wrong: [4, 3, 5],
+    models: [],
   },
   {
     source: "local",
@@ -394,6 +396,7 @@ const FIXTURE_TRANSCRIPTION_OPTIONS = [
     chosen: false,
     model: "nemotron-3.5-asr-streaming-0.6b",
     measured_words_wrong: null,
+    models: [],
   },
   {
     source: "provider",
@@ -406,6 +409,7 @@ const FIXTURE_TRANSCRIPTION_OPTIONS = [
     chosen: false,
     model: null,
     measured_words_wrong: [2, 1, 3],
+    models: [],
   },
   {
     source: "provider",
@@ -418,6 +422,7 @@ const FIXTURE_TRANSCRIPTION_OPTIONS = [
     chosen: false,
     model: null,
     measured_words_wrong: null,
+    models: [],
   },
   {
     source: "provider",
@@ -425,11 +430,15 @@ const FIXTURE_TRANSCRIPTION_OPTIONS = [
     name: "Mistral",
     group: "",
     blurb: "",
-    status: "needs-key",
-    detail: "Mistral needs a key.",
+    status: "ready",
+    detail: null,
     chosen: false,
     model: null,
-    measured_words_wrong: null,
+    measured_words_wrong: [0, 4, 14],
+    models: [
+      { id: "voxtral-mini-transcribe-3", name: "Voxtral Mini Transcribe 3", measured_words_wrong: [0, 4, 14] },
+      { id: "voxtral-small-transcribe-3", name: "Voxtral Small Transcribe 3", measured_words_wrong: [0, 2, 9] },
+    ],
   },
   {
     source: "provider",
@@ -442,6 +451,7 @@ const FIXTURE_TRANSCRIPTION_OPTIONS = [
     chosen: false,
     model: null,
     measured_words_wrong: null,
+    models: [],
   },
   {
     source: "provider",
@@ -454,6 +464,7 @@ const FIXTURE_TRANSCRIPTION_OPTIONS = [
     chosen: false,
     model: null,
     measured_words_wrong: null,
+    models: [],
   },
   {
     source: "provider",
@@ -466,6 +477,7 @@ const FIXTURE_TRANSCRIPTION_OPTIONS = [
     chosen: false,
     model: null,
     measured_words_wrong: null,
+    models: [],
   },
 ] satisfies TranscriptionOptionView[];
 

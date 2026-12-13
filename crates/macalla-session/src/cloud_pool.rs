@@ -47,6 +47,41 @@ pub struct PoolOffer {
     /// The most input tokens the model takes, when the provider's list says.
     /// Anthropic, Gemini and Mistral say; OpenAI's list does not.
     pub input_token_limit: Option<u64>,
+    /// Who made the model, when the provider serves another company's model
+    /// (Mistral serves DeepSeek's and Z.ai's). `None` for the provider's
+    /// own. Data only: the app words the label.
+    pub made_by: Option<Maker>,
+}
+
+/// A company whose models a provider serves alongside its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Maker {
+    DeepSeek,
+    ZAi,
+}
+
+impl Maker {
+    /// The company's name, as it writes it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::DeepSeek => "DeepSeek",
+            Self::ZAi => "Z.ai",
+        }
+    }
+}
+
+/// The maker of a model Mistral serves for another company, read from the id
+/// prefixes its listing used on 2026-12-11 (`deepseek-…`, `zai-glm-…`,
+/// `glm-…`). Mistral's listing gives every model `owned_by: "mistralai"`, so
+/// the id is the only field that says.
+fn mistral_maker(id: &str) -> Option<Maker> {
+    if id.starts_with("deepseek-") {
+        Some(Maker::DeepSeek)
+    } else if id.starts_with("zai-") || id.starts_with("glm-") {
+        Some(Maker::ZAi)
+    } else {
+        None
+    }
 }
 
 /// The providers a pool can hold that have a saved key, in
@@ -362,7 +397,10 @@ fn mistral_offers(models: &[mistral::Model]) -> Vec<PoolOffer> {
     models
         .iter()
         .filter(|model| model.completion_chat && !model.archived && model.deprecation.is_none())
-        .map(|model| offer(&model.id, "", model.max_context_length))
+        .map(|model| PoolOffer {
+            made_by: mistral_maker(&model.id),
+            ..offer(&model.id, "", model.max_context_length)
+        })
         .collect()
 }
 
@@ -372,6 +410,7 @@ fn offer(id: &str, name: &str, input_token_limit: Option<u64>) -> PoolOffer {
         id: id.to_string(),
         name: if name.is_empty() { id } else { name }.to_string(),
         input_token_limit,
+        made_by: None,
     }
 }
 
@@ -419,6 +458,7 @@ mod tests {
                 id: "gpt-5".to_string(),
                 name: "gpt-5".to_string(),
                 input_token_limit: None,
+                made_by: None,
             }
         );
     }
@@ -612,6 +652,7 @@ mod tests {
                 id: "claude-test".to_string(),
                 name: "Claude Test".to_string(),
                 input_token_limit: Some(200_000),
+                made_by: None,
             }]
         );
     }
@@ -657,6 +698,39 @@ mod tests {
         ]);
         assert_eq!(ids(&offers), vec!["mistral-test"]);
         assert_eq!(offers[0].input_token_limit, Some(128_000));
+    }
+
+    #[test]
+    fn mistral_names_the_maker_of_a_model_it_serves_for_another_company() {
+        let model = |id: &str| mistral::Model {
+            id: id.to_string(),
+            completion_chat: true,
+            max_context_length: None,
+            archived: false,
+            deprecation: None,
+            aliases: Vec::new(),
+        };
+        // Ids as Mistral's listing gave them on 2026-12-11.
+        let offers = mistral_offers(&[
+            model("mistral-small-latest"),
+            model("deepseek-v4-1-flash-1017"),
+            model("zai-glm-5-3-flash"),
+            model("glm-5-latest"),
+            model("ministral-8b-latest"),
+        ]);
+        let makers: Vec<_> = offers.iter().map(|o| o.made_by).collect();
+        assert_eq!(
+            makers,
+            vec![
+                None,
+                Some(Maker::DeepSeek),
+                Some(Maker::ZAi),
+                Some(Maker::ZAi),
+                None
+            ]
+        );
+        assert_eq!(Maker::DeepSeek.name(), "DeepSeek");
+        assert_eq!(Maker::ZAi.name(), "Z.ai");
     }
 
     #[test]

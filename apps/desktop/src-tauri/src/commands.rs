@@ -223,6 +223,16 @@ fn transcription_choose_with(
             if provider.id == "openrouter" && choice.model.as_deref().unwrap_or("").is_empty() {
                 return Err("Choose an OpenRouter model first.".into());
             }
+            if !macalla_session::choice::provider_accepts_transcription_model(
+                provider.id,
+                choice.model.as_deref(),
+            ) {
+                return Err(crate::engine_words::not_a_provider_model(
+                    provider.name,
+                    choice.model.as_deref().unwrap_or_default(),
+                )
+                .into());
+            }
             history.set_cloud_choice(&choice.id, choice.model.as_deref())
         }
         other => {
@@ -1193,13 +1203,26 @@ pub struct TranscriptionOptionView {
     /// Whether dictations run on this option now.
     pub chosen: bool,
     /// The catalogue id of the model a local engine runs on. For a
-    /// provider, the stored choice's own model id (OpenRouter only) when
+    /// provider, the stored choice's own model id (OpenRouter, or one of
+    /// `models` other than the default) when
     /// this row is the one `chosen`; `None` for a provider that is not
     /// chosen, or whose choice carries no model.
     pub model: Option<String>,
     /// Words wrong on Macalla's own measured clips
     /// ([`macalla_session::choice::measured_transcription`]), or `None` when
     /// nobody has measured this id.
+    pub measured_words_wrong: Option<[u16; 3]>,
+    /// The models a provider offers by name, default first
+    /// ([`macalla_session::choice::provider_transcription_models`]); empty
+    /// for a local engine and for a provider that runs one fixed model.
+    pub models: Vec<ProviderModelView>,
+}
+
+/// One of a provider's named transcription models, for the Models page.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ProviderModelView {
+    pub id: String,
+    pub name: String,
     pub measured_words_wrong: Option<[u16; 3]>,
 }
 
@@ -1265,6 +1288,7 @@ fn transcription_option_views(
                     chosen: e.id == in_use,
                     model: e.model.map(str::to_string),
                     measured_words_wrong: macalla_session::choice::measured_transcription(e.id),
+                    models: Vec::new(),
                 }
             }
             TranscriptionOption::Cloud {
@@ -1290,6 +1314,14 @@ fn transcription_option_views(
                     measured_words_wrong: macalla_session::choice::measured_transcription(
                         provider.id,
                     ),
+                    models: macalla_session::choice::provider_transcription_models(provider.id)
+                        .iter()
+                        .map(|m| ProviderModelView {
+                            id: m.id.to_string(),
+                            name: m.name.to_string(),
+                            measured_words_wrong: m.measured_words_wrong,
+                        })
+                        .collect(),
                 }
             }
         })
@@ -1937,6 +1969,22 @@ pub struct PoolOfferView {
     pub id: String,
     pub name: String,
     pub input_token_limit: Option<u64>,
+    /// "Made by …, served by Mistral." for a model the provider serves for
+    /// another company, worded by `enhancement_words`; `None` for the
+    /// provider's own.
+    pub served_by: Option<String>,
+}
+
+/// [`PoolOfferView`] for one offer, with its served-by line worded here.
+fn pool_offer_view(o: macalla_session::cloud_pool::PoolOffer) -> PoolOfferView {
+    PoolOfferView {
+        served_by: o
+            .made_by
+            .map(|maker| crate::enhancement_words::served_by_mistral(maker.name())),
+        id: o.id,
+        name: o.name,
+        input_token_limit: o.input_token_limit,
+    }
 }
 
 /// What one provider's pool listing returns: its offers, when the underlying
@@ -1966,15 +2014,7 @@ fn pool_models_with(
         macalla_session::cloud_pool::pool_offers(provider, keys, cache_dir, refresh, now_ms())?;
     Ok(PoolModelsView {
         provider: provider.to_string(),
-        offers: result
-            .offers
-            .into_iter()
-            .map(|o| PoolOfferView {
-                id: o.id,
-                name: o.name,
-                input_token_limit: o.input_token_limit,
-            })
-            .collect(),
+        offers: result.offers.into_iter().map(pool_offer_view).collect(),
         fetched_at_ms: result.fetched_at_ms,
         stale_reason: result.stale_reason,
     })
@@ -2283,6 +2323,65 @@ mod tests {
                 model: Some("openai/gpt-transcribe".to_string()),
             })
         );
+    }
+
+    #[test]
+    fn mistral_keeps_a_model_from_its_list_and_refuses_one_that_is_not() {
+        if !macalla_session::choice::cloud_transcription_compiled_in() {
+            return;
+        }
+        let history = crate::history::HistoryHandle::in_memory_for_test();
+        let store = MemoryStore::new();
+        providers::store_key(&store, "mistral", "sk-test").unwrap();
+        let error = transcription_choose_with(
+            &history,
+            &store,
+            &provider_choice("mistral", Some("voxtral-mini-latest")),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("voxtral-mini-latest"), "{error}");
+        assert_eq!(history.cloud_choice(), None);
+
+        transcription_choose_with(
+            &history,
+            &store,
+            &provider_choice("mistral", Some("voxtral-small-transcribe-3")),
+        )
+        .unwrap();
+        assert_eq!(
+            history.cloud_choice(),
+            Some(crate::history::CloudChoice {
+                provider: "mistral".to_string(),
+                model: Some("voxtral-small-transcribe-3".to_string()),
+            })
+        );
+    }
+
+    #[test]
+    fn the_mistral_row_lists_its_models_with_their_own_marks() {
+        let store = MemoryStore::new();
+        let overview = overview_with(&store, None);
+        let Some(mistral) = overview.transcription.iter().find(|t| t.id == "mistral") else {
+            return; // built without cloud transcription
+        };
+        let models: Vec<(&str, Option<[u16; 3]>)> = mistral
+            .models
+            .iter()
+            .map(|m| (m.id.as_str(), m.measured_words_wrong))
+            .collect();
+        assert_eq!(
+            models,
+            [
+                ("voxtral-mini-transcribe-3", Some([0, 4, 14])),
+                ("voxtral-small-transcribe-3", Some([0, 2, 9])),
+            ]
+        );
+        let openai = overview
+            .transcription
+            .iter()
+            .find(|t| t.id == "openai")
+            .unwrap();
+        assert!(openai.models.is_empty(), "{openai:?}");
     }
 
     #[test]
@@ -3537,6 +3636,28 @@ mod tests {
             .collect();
         assert_eq!(ids, vec!["anthropic", "mistral"]);
         assert!(overview.pool_providers.iter().all(|p| !p.name.is_empty()));
+    }
+
+    #[test]
+    fn a_pool_offer_another_company_made_carries_the_served_by_line() {
+        use macalla_session::cloud_pool::{Maker, PoolOffer};
+        let view = pool_offer_view(PoolOffer {
+            id: "zai-glm-5-3-flash".to_string(),
+            name: "zai-glm-5-3-flash".to_string(),
+            input_token_limit: None,
+            made_by: Some(Maker::ZAi),
+        });
+        assert_eq!(
+            view.served_by.as_deref(),
+            Some("Made by Z.ai, served by Mistral.")
+        );
+        let own = pool_offer_view(PoolOffer {
+            id: "mistral-small-latest".to_string(),
+            name: "mistral-small-latest".to_string(),
+            input_token_limit: None,
+            made_by: None,
+        });
+        assert_eq!(own.served_by, None);
     }
 
     #[test]

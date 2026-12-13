@@ -2477,7 +2477,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "macalla-cli"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "anyhow",
  "clap",
@@ -2495,7 +2495,7 @@ dependencies = [
 
 [[package]]
 name = "macalla-core"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "comrak",
  "rtrb",
@@ -2508,7 +2508,7 @@ dependencies = [
 
 [[package]]
 name = "macalla-desktop"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "macalla-core",
  "macalla-engines",
@@ -2526,12 +2526,13 @@ dependencies = [
  "tauri-plugin-single-instance",
  "tracing",
  "tracing-subscriber",
+ "transcribe-cpp",
  "windows-sys 0.101.0",
 ]
 
 [[package]]
 name = "macalla-engines"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "dirs 7.0.0",
  "earshot",
@@ -2548,7 +2549,7 @@ dependencies = [
 
 [[package]]
 name = "macalla-enhancers"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "macalla-core",
  "serde",
@@ -2559,7 +2560,7 @@ dependencies = [
 
 [[package]]
 name = "macalla-platform"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "apple-native-keyring-store",
  "arboard",
@@ -2584,7 +2585,7 @@ dependencies = [
 
 [[package]]
 name = "macalla-session"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "macalla-core",
  "macalla-engines",
@@ -2600,7 +2601,7 @@ dependencies = [
 
 [[package]]
 name = "macalla-translators"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "macalla-core",
  "tracing",

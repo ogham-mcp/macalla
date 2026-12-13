@@ -33,6 +33,18 @@ pub(crate) const CLEAN_TRANSCRIPT_LABEL: &str = "Let the model remove filler wor
 pub(crate) const CLEAN_TRANSCRIPT_ABOUT: &str = "This engine can leave out um, uh and repeated \
      words as it writes. It can also change a word you said, so it is off until you turn it on.";
 
+/// The Models page's error under a provider's transcription row
+/// (`commands.rs`'s `transcription_choose_with`), when the page asked for a
+/// model that provider does not offer by name. `{provider}` is the provider's
+/// name and `{model}` the model id asked for.
+const NOT_A_PROVIDER_MODEL: &str = "{provider} has no transcription model called {model} here.";
+
+pub(crate) fn not_a_provider_model(provider: &str, model: &str) -> String {
+    NOT_A_PROVIDER_MODEL
+        .replace("{provider}", provider)
+        .replace("{model}", model)
+}
+
 pub(crate) fn download_to_start(model: &str, megabytes: u64) -> String {
     DOWNLOAD_TO_START
         .replace("{model}", model)
@@ -51,6 +63,15 @@ pub(crate) fn no_model_notice(shortcut: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_unknown_model_line_names_the_provider_and_the_model() {
+        let said = not_a_provider_model("Mistral", "voxtral-x");
+        assert_eq!(
+            said,
+            "Mistral has no transcription model called voxtral-x here."
+        );
+    }
 
     #[test]
     fn the_download_line_fills_the_model_and_the_size() {

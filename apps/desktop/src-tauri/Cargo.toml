@@ -73,6 +73,14 @@ macalla-platform = { workspace = true, features = ["hotkey"] }
 # version the platform crate and Tauri already pull in, so no new package.
 windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
 
+# Only for its build metadata: Cargo hands a library's output folders to the
+# crates that depend on it directly, and build.rs needs transcribe.cpp's to
+# put its runtime DLLs and CPU modules in the installer (see
+# windows_runtime.rs). Same version and feature as macalla-engines, so it
+# adds no package and no second build.
+[target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
+transcribe-cpp = { workspace = true, features = ["dynamic-backends"] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 macalla-platform = { workspace = true, features = ["hotkey"] }
 # The overlay's non-activating panel (`src/overlay_panel.rs`). The same

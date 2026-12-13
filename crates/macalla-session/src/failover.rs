@@ -186,7 +186,7 @@ impl Failover<Member> {
 fn error_kind(error: &macalla_core::Error) -> &'static str {
     match error {
         macalla_core::Error::Audio(_) => "audio",
-        macalla_core::Error::Stt { .. } => "transcription",
+        macalla_core::Error::Stt { .. } | macalla_core::Error::Cloud { .. } => "transcription",
         macalla_core::Error::Enhance { message, .. } => enhance_kind(message),
         macalla_core::Error::Unsupported { .. } => "unsupported",
         macalla_core::Error::SchemaVersion { .. } => "schema version",

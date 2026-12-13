@@ -361,10 +361,15 @@ function LocalEngineRow({
   } else if (model && model.state === "absent" && option.status === "needs-download") {
     actions.push(button("Download", () => modelDownload(model.id)));
   } else if (option.status === "ready") {
-    if (!option.chosen && !isPreview) {
+    // The live-preview engine gets Use too: choosing it drops the cloud
+    // provider and dictates on this engine alone. Remove stays off it while
+    // it shows the preview.
+    if (!option.chosen) {
       actions.push(
         button("Use", () => transcriptionChoose({ source: "local", id: option.id }), busy),
       );
+    }
+    if (!option.chosen && !isPreview) {
       if (model) {
         actions.push(button("Remove", () => modelRemove(model.id)));
       }
@@ -479,7 +484,7 @@ const PROVIDER_PRICES: Record<string, string> = {
   openai: "Transcription $0.0045 a minute; Enhancement priced per token",
   anthropic: "Enhancement priced per token",
   gemini: "Transcription about $0.005 a minute; Enhancement priced per token",
-  mistral: "Transcription $0.003 a minute; Enhancement priced per token",
+  mistral: "Transcription $0.0035 to $0.004 a minute; Enhancement priced per token",
   "ollama-cloud": "Priced per token, with a surcharge 12:00 to 18:00 UTC on weekdays",
   openrouter: "Priced per model; each reply reports its cost",
   elevenlabs: "Billed by the hour of audio",
@@ -499,7 +504,7 @@ const CLOUD_STT: Record<string, { model: string; blurb: string }> = {
     blurb: "Uses your Dictionary. Your text takes several seconds to arrive after you stop dictating.",
   },
   mistral: {
-    model: "voxtral-mini-latest",
+    model: "voxtral-mini-transcribe-3",
     blurb: "Uses your Dictionary. Your text arrives shortly after you stop dictating.",
   },
   elevenlabs: {
@@ -563,25 +568,57 @@ function ProviderTranscriptionRow({
 }) {
   const [error, setError] = useState<string | null>(null);
   const info = CLOUD_STT[option.id];
+  const models = option.models;
+  // The model running now when this row is chosen: the stored one, or the
+  // provider's default (first) when the choice carries none.
+  const running = option.chosen ? (option.model ?? models[0]?.id ?? null) : null;
+  const [picked, setPicked] = useState<string | null>(running ?? models[0]?.id ?? null);
+  const pickedModel = models.find((m) => m.id === picked) ?? null;
   const use = () => {
     setError(null);
-    runChoice(() => transcriptionChoose({ source: "provider", id: option.id }))
+    // The default goes as no model, so a later change of default reaches it.
+    const model = picked && picked !== models[0]?.id ? picked : undefined;
+    runChoice(() => transcriptionChoose({ source: "provider", id: option.id, model }))
       .then(onChange)
       .catch((e: unknown) => setError(String(e)));
   };
+  const shownModel = models.length > 0 ? picked : info?.model;
+  const canUse = !option.chosen || (models.length > 0 && picked !== running);
   return (
     <li className="engine-row">
       <div className="item-text">
         <span className="item-name">
           {option.name}
-          {info && info.model !== option.name && ` · ${info.model}`}
-          {option.chosen && <span className="engine-in-use"> · in use</span>}
+          {shownModel && shownModel !== option.name && ` · ${shownModel}`}
+          {option.chosen && picked === running && <span className="engine-in-use"> · in use</span>}
         </span>
         <span className="item-status">{info?.blurb ?? ""}</span>
-        <Pips wrong={option.measured_words_wrong} />
+        {models.length < 2 && (
+          <Pips wrong={pickedModel?.measured_words_wrong ?? option.measured_words_wrong} />
+        )}
+        {models.length > 1 && (
+          <div className="or-picker">
+            {models.map((m) => (
+              <label key={m.id} className="or-option">
+                <input
+                  type="radio"
+                  name={`${option.id}-transcription-model`}
+                  value={m.id}
+                  checked={picked === m.id}
+                  onChange={() => setPicked(m.id)}
+                />
+                <span>
+                  {m.name}
+                  <span className="or-sub">{m.id}</span>
+                </span>
+                <Pips wrong={m.measured_words_wrong} />
+              </label>
+            ))}
+          </div>
+        )}
         {error && <span className="card-error">{error}</span>}
       </div>
-      {!option.chosen && (
+      {canUse && (
         <div className="row-actions">
           <button type="button" className="button" disabled={busy} onClick={use}>
             Use
@@ -1636,6 +1673,7 @@ function PoolCleanupPanel({
                     <span>
                       {offer.name}
                       {offer.name !== offer.id && <span className="or-sub">{offer.id}</span>}
+                      {offer.served_by && <span className="or-sub">{offer.served_by}</span>}
                     </span>
                     {at >= 0 && <span className="kind">{at + 1}</span>}
                   </label>

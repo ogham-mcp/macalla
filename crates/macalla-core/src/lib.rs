@@ -30,4 +30,4 @@ pub mod translate;
 pub mod vad;
 pub mod vtt;
 
-pub use error::{Error, Result};
+pub use error::{CloudReason, Error, Result};

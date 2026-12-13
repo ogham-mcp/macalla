@@ -111,6 +111,13 @@ pub fn core(error: &macalla_core::Error) -> String {
              different engine under Transcription on the Models page.",
             engine_name(engine)
         ),
+        // A cloud request that failed, outside a dictation (which words its
+        // own notice): the provider, then why, from the typed reason.
+        Error::Cloud { engine, reason, .. } => format!(
+            "{} {}",
+            crate::cloud_words::could_not_transcribe(&engine_name(engine)),
+            crate::cloud_words::reason(*reason)
+        ),
         // Every producer -- macalla-session's summary.rs, failover.rs and
         // choice.rs (an Apple Intelligence availability check), macalla-core's
         // meeting_summary.rs, and every macalla-enhancers adapter (openai.rs,
@@ -233,6 +240,10 @@ pub fn cloud_failure(failure: &macalla_session::CloudFailure) -> String {
         // switching engines -- not what a bad key or a dead connection
         // needs, and there is no local "engine" to switch to for a cloud
         // provider anyway. The caller already names the provider once.
+        // A request that went out, or tried to: the adapter sorted why.
+        CloudFailure::Transcribe(macalla_core::Error::Cloud { reason, .. }) => {
+            crate::cloud_words::reason(*reason).to_string()
+        }
         CloudFailure::Transcribe(macalla_core::Error::Stt { .. }) => {
             "Check its key under Providers on the Models page, and your connection.".to_string()
         }
@@ -396,6 +407,7 @@ fn core_level(error: &macalla_core::Error) -> Level {
     match error {
         Error::Audio(_) => Level::WARN,
         Error::Stt { .. } => Level::WARN,
+        Error::Cloud { .. } => Level::WARN,
         Error::Enhance { .. } => Level::WARN,
         Error::Unsupported { .. } => Level::WARN,
         Error::SchemaVersion { .. } => Level::WARN,

@@ -67,6 +67,8 @@ pub enum Family {
     Whisper,
     /// Cohere Transcribe 2, transcribe.cpp's `cohere_v2`.
     CohereV2,
+    /// Voxtral Mini 4B Realtime, transcribe.cpp's `voxtral_realtime`.
+    Voxtral,
 }
 
 impl ModelSpec {
@@ -326,8 +328,47 @@ pub const COHERE_TRANSCRIBE_2: ModelSpec = ModelSpec {
             it hears you. Slower than Nano, and a 2352 MB download.",
 };
 
+// Voxtral Mini 4B Realtime, Mistral's streaming model, released under
+// Apache-2.0 and ported by handy-computer. Evaluated 2026-09-10 and re-measured
+// on transcribe.cpp 0.6.0 on 2026-12-11 (docs/benchmarks.md, "Voxtral Mini 4B
+// Realtime on transcribe.cpp 0.6.0"). It keeps pace with speech on Metal and
+// not on a CPU alone, so the catalogue offers it on macOS only; SPEC section 7
+// lets it exceed the default memory budget as a named opt-in large engine.
+
+/// Voxtral Mini 4B Realtime, Q4_K_M: the file both evaluations ran.
+pub const VOXTRAL_REALTIME: ModelSpec = ModelSpec {
+    id: "voxtral-mini-4b-realtime-2602",
+    engine: "voxtral-mini-4b-realtime",
+    name: "Voxtral Mini 4B Realtime",
+    file: "Voxtral-Mini-4B-Realtime-2602-Q4_K_M.gguf",
+    url: "https://huggingface.co/handy-computer/Voxtral-Mini-4B-Realtime-2602-gguf/resolve/main/Voxtral-Mini-4B-Realtime-2602-Q4_K_M.gguf",
+    sha256: "39dc1f65539373a406edea7490505822d77c12edff521744678717eef4da4723",
+    bytes: 2_830_493_984,
+    licence: "Apache-2.0",
+    attribution: "Voxtral Mini 4B Realtime by Mistral AI \
+                  (huggingface.co/mistralai/Voxtral-Mini-4B-Realtime-2602), converted to GGUF \
+                  and quantised to Q4_K_M by handy-computer \
+                  (huggingface.co/handy-computer/Voxtral-Mini-4B-Realtime-2602-gguf). \
+                  Licensed under Apache-2.0. Macalla uses the file unmodified.",
+    family: Family::Voxtral,
+    languages: VOXTRAL_LANGUAGES,
+    engine_name: "Voxtral Realtime",
+    group: "Mistral",
+    blurb: "Shows words as you speak, in 13 languages. A large model: a 2830 MB \
+            download, and about 4.4 GB of memory while you dictate.",
+};
+
+/// The languages Voxtral Mini 4B Realtime reports about itself.
+const VOXTRAL_LANGUAGES: &[&str] = &[
+    "en", "fr", "es", "de", "ru", "zh", "ja", "it", "pt", "nl", "ar", "hi", "ko",
+];
+
 /// Every model this build knows how to fetch, in the order the Engine card
 /// lists them.
+///
+/// Voxtral Realtime is listed on macOS only: on a CPU alone it took 13.1 s
+/// of compute for 10.1 s of speech, so off macOS, where Macalla runs on the
+/// CPU, it could not stream a dictation.
 pub fn catalogue() -> &'static [ModelSpec] {
     &[
         PARAKEET_TDT_V3,
@@ -337,6 +378,8 @@ pub fn catalogue() -> &'static [ModelSpec] {
         WHISPER_MEDIUM,
         COHERE_TRANSCRIBE_2_NANO,
         COHERE_TRANSCRIBE_2,
+        #[cfg(target_os = "macos")]
+        VOXTRAL_REALTIME,
     ]
 }
 

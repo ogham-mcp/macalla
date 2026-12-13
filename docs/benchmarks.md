@@ -4730,3 +4730,140 @@ The first transcription after a load stayed at about 50 ms in both, so the
 mapping does not move the cost onto the first dictation. `msync` is not a full
 `purge`, so a truly cold disk may be slower. Timings were taken with light load
 on the machine.
+
+## Voxtral Transcribe 3 on Mistral's API (2026-12-11)
+
+Mistral's model listing gives `voxtral-mini-latest`, the model Macalla sent
+until now, as an alias of `voxtral-mini-2602`, deprecated from 2027-02-28. The
+same listing has two batch transcription models that are not deprecated:
+`voxtral-mini-transcribe-3` and `voxtral-small-transcribe-3`. The same three
+clips as "Cloud transcription (2026-09-11)" went to each, whole, one request
+per clip, with the language set to `en` and no dictionary sent.
+`voxtral-mini-latest` ran again as a control.
+
+| Model | control-harvard, 25.0 s | tech-terms, 11.3 s | clinical, 32.4 s | Words wrong | Request time per clip |
+|---|---|---|---|---|---|
+| voxtral-mini-latest (control) | 0.000 | 0.133 | 0.219 | 0 / 4 / 14 | 834 / 518 / 1,151 ms |
+| voxtral-mini-transcribe-3 | 0.000 | 0.133 | 0.219 | 0 / 4 / 14 | 1,175 / 753 / 1,053 ms |
+| voxtral-small-transcribe-3 | 0.000 | 0.067 | 0.141 | 0 / 2 / 9 | 1,220 / 665 / 1,402 ms |
+
+- The control matched its September score on every clip, so the method
+  reproduces.
+- Mini Transcribe 3 scored the same as the model it replaces. Small Transcribe
+  3 had the fewest errors of any Mistral model measured here. On clinical
+  it wrote "atorvastatin", which both Mini models misspelled.
+- The request time is the upload and the reply only. It is not comparable with
+  the September column, which also counted process start and reading the file.
+  One request per clip, so a difference of a few hundred milliseconds is noise.
+- All three models accepted the dictionary field, `context_bias`, with HTTP
+  200, in one request each on the clinical clip. Scores with a dictionary were
+  not measured.
+- Mistral's model pages give $0.0035 a minute for Mini Transcribe 3 and $0.004
+  a minute for Small Transcribe 3.
+
+Macalla now sends `voxtral-mini-transcribe-3` when Mistral is chosen with no
+model, and the Models page offers Small Transcribe 3 beside it. The
+`realtime` models in the same listing need a streaming endpoint that Macalla
+does not use, so they are not offered.
+
+## Voxtral Mini 4B Realtime on transcribe.cpp 0.6.0 (2026-12-11)
+
+The September measurements of Voxtral Mini 4B Realtime (above) were taken
+before transcribe.cpp mapped weights from the file. This re-runs it on
+`transcribe-cpp` 0.6.0, the version the workspace builds, with a small Rust
+program against the published crate, on the M1 Pro laptop (16 GB). The file is
+the same `Voxtral-Mini-4B-Realtime-2602-Q4_K_M.gguf`, 2,830,493,984 bytes,
+SHA-256 `39dc1f65…4da4723`. Memory is the peak footprint from
+`/usr/bin/time -l`, as in "Memory after transcribe.cpp 0.4.1 maps the
+weights"; the mapped file is shown beside it, because those pages are in
+memory as file cache while the model runs. Streams were fed 100 ms at a time
+at real time.
+
+| Run, Metal | Peak footprint | Mapped file | Wall time for the audio | First text after speech | Final text after the audio ends | Slowest 100 ms feed |
+|---|---:|---:|---|---:|---:|---:|
+| One-shot, four fixtures | 346 MB (September: 4,166 MB) | 2,692 MB | — | — | — | — |
+| One stream, `clinical` (32.4 s) | 1,722 MB (September: 5,513 MB) | 2,692 MB | 33.1 s | 1,555 ms | 716 ms | 651 ms |
+| One stream, first 120 s of `long` | 1,725 MB | 2,692 MB | 120.8 s | 2,335 ms | 525 ms | 558 ms |
+| Two streams at once, 120 s each, two loads of the file | 3,357 MB | 2,692 MB, shared | 121.5 s | 2,566 ms | 942–961 ms | 828–847 ms |
+
+- **One stream per loaded model.** A second stream on the same loaded model is
+  refused with `Busy("a stream is already active on this model")`. Two streams,
+  as a live meeting needs for the microphone and the other side of the call,
+  take two loads; the second load took 173 ms and the two share the mapped file.
+- **Both streams kept pace** with real time on this machine. Text still arrives
+  in bursts: the slowest single feed took up to 0.85 s with two streams.
+- **Without a GPU it does not keep pace.** Strict CPU (`Backend::Cpu`) took
+  13,110 ms of compute for the 10.1 s `tech-terms-2`, using all ten cores. A
+  machine with no GPU would need a faster CPU than this one to stream it.
+- **Load** was 9.3 s on the first run, 7 s of it compiling Metal kernels, and
+  0.25–1.4 s afterwards.
+
+One-shot compute was 9,589 ms for the 25 s `control-harvard` (September: 9,747
+ms). Word error rate, scored with `bench/engine-wer.py`:
+
+| Fixture | September | 0.6.0 |
+|---|---:|---:|
+| control-harvard | 0.013 | 0.013 |
+| tech-terms | 0.167 | 0.167 |
+| tech-terms-2 | 0.095 | 0.095 |
+| clinical | 0.219 | 0.188 |
+
+**Reading.** Accuracy is unchanged and the footprint fell by two thirds or
+more, but a stream still touches about 4.4 GB counting the mapped file, and a
+live meeting about 6 GB. That is above the 2.5 GB budget for defaults, so
+Voxtral stays an opt-in large engine, and the figures on its card change to
+these.
+
+## Ministral 3 on a local server, against Mistral's API (2026-12-11)
+
+The cleanup fixtures and scoring of "Cloud models for cleanup", run with
+today's build. Local models ran in Ollama 0.40.21 (the app from ollama.com) on
+a Mac mini with an M5 Pro and 24 GB, reached from the M1 Pro laptop over the
+network, one model loaded at a time. Cloud models ran on Mistral's API
+from the same laptop. Times include the network.
+
+| Model | Where | Exact of 20, two runs | p50 | p95 | Rejected by the guard |
+|---|---|---:|---:|---:|---:|
+| mistral-small-latest | Mistral API | 17, 18 | 388, 406 ms | 730, 623 ms | 2, 2 |
+| ministral-3:14b (Q4_K_M, 9.1 GB) | local | 13, 13 | 530, 524 ms | 705, 679 ms | 3, 3 |
+| ministral-3b-latest | Mistral API | 13, 13 | 269, 260 ms | 795, 566 ms | 1, 1 |
+| ministral-8b-latest | Mistral API | 11, 13 | 350, 500 ms | 730, 1,285 ms | 5, 4 |
+| ministral-3:8b (Q4_K_M, 6.0 GB) | local | 12, 12 | 426, 374 ms | 1,152, 1,081 ms | 5, 5 |
+| ministral-3:3b (Q4_K_M, 3.0 GB) | local | 7, 7 | 196, 218 ms | 251, 300 ms | 1, 1 |
+| Tier 0, no model | — | 0 | — | — | — |
+
+The first request, including the load, took 3.5 s for 8b and 4.7 s for 14b.
+Every local model returned the same replies in both runs. The Ministral 3
+weights are Apache-2.0 at all three sizes.
+
+- **Mistral Small is the only Mistral model clearly ahead** of the rest.
+- **The local 3b scored about half the API's 3b.** Whether `ministral-3b-latest`
+  is the same model as Ministral 3 3B is not stated by the name, and the local
+  file is quantised to 4 bits, so the gap is not attributed to either.
+- **Homebrew's Ollama cannot load these models.** Its build of 0.40.21 fails
+  every request with `done_getting_tensors: wrong number of tensors`, because
+  its bundled `llama-server` lacks Ollama's llama.cpp patches
+  (Homebrew/homebrew-core#329058, open on this date). The ollama.com app loads
+  them.
+
+Two third-party models Mistral serves, run the same way through Mistral's EU
+endpoint (`api.eu.mistral.ai`) on 2026-12-11, with `mistral-small-latest` on
+that endpoint for comparison:
+
+| Model | Exact of 20, two runs | p50 | p95 | Rejected by the guard |
+|---|---:|---:|---:|---:|
+| deepseek-v4-1-flash-1017 | 18, 18 | 306, 281 ms | 535, 495 ms | 0, 0 |
+| mistral-small-latest, EU endpoint | 17, 17 | 394, 432 ms | 606, 558 ms | 2, 2 |
+| zai-glm-5-3-flash, before the adapter change | none returned | — | — | — |
+| zai-glm-5-3-flash, after it | 18, 19 | 360, 344 ms | 531, 658 ms | 0, 0 |
+
+GLM 5.3 Flash always reasons: Mistral refuses `reasoning_effort: "none"` for it
+("supported values: low, high, max"), and without the setting it spent 385 to
+452 tokens thinking on a one-line request and returned its reply as a list of
+thinking and text parts. Macalla's endpoint adapter read a plain string, so it
+reported no text. The adapter now reads the text parts and, when `none` and
+`minimal` are refused, asks for `low`. At `low`, GLM 5.3 Flash scored 18 and 19
+exact of 20, the best of the models measured here, at about Mistral Small's
+speed. The first request of a session is slower, because two requests are
+refused before `low` is sent. Voxtral Mini Transcribe 3 also answered on the EU and US
+endpoints with the same transcript.

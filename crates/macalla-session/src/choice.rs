@@ -664,10 +664,15 @@ pub fn cloud_transcription_compiled_in() -> bool {
 /// and clinical clips of 80, 30 and 64 words (174 total), before the
 /// dictionary. From `docs/benchmarks.md`: the local engines are measured in
 /// "Canary 180M Flash and Whisper, the small models", "Nemotron 3.5 ASR
-/// streaming 0.6b, against Parakeet and Apple" and "Cohere Transcribe 2 on
-/// this Mac"; the providers are measured in "Cloud transcription
+/// streaming 0.6b, against Parakeet and Apple", "Cohere Transcribe 2 on
+/// this Mac" and "Voxtral Mini 4B Realtime on transcribe.cpp 0.6.0" (its
+/// one-shot word error rates times the clip lengths); the providers are
+/// measured in "Cloud transcription
 /// (2026-09-11)", with no dictionary sent, except Cohere's, which is
-/// Transcribe 2 from "Cohere Transcribe 2 (2026-12-07)". One
+/// Transcribe 2 from "Cohere Transcribe 2 (2026-12-07)", and Mistral's,
+/// which is Voxtral Mini Transcribe 3, its default, from "Voxtral Transcribe
+/// 3 on Mistral's API (2026-12-11)" (each of Mistral's models carries its own
+/// in [`provider_transcription_models`]). One
 /// request per clip, so a difference of one word is noise.
 ///
 /// Keyed by [`macalla_engines::registry::EngineInfo::id`] for a local engine
@@ -681,6 +686,10 @@ const MEASURED_TRANSCRIPTION: &[(&str, [u16; 3])] = &[
     ("nemotron-3.5-streaming", [0, 4, 14]),
     ("cohere-transcribe-2-nano", [0, 4, 11]),
     ("cohere-transcribe-2", [0, 4, 10]),
+    // Listed only where the catalogue offers it (macOS); see
+    // `macalla_engines::models::catalogue`.
+    #[cfg(target_os = "macos")]
+    ("voxtral-mini-4b-realtime", [1, 5, 12]),
     ("whisper-small.en", [0, 6, 16]),
     ("whisper-medium.en", [0, 2, 15]),
     ("whisper-medium", [0, 4, 14]),
@@ -690,6 +699,59 @@ const MEASURED_TRANSCRIPTION: &[(&str, [u16; 3])] = &[
     ("elevenlabs", [0, 0, 5]),
     ("cohere", [0, 4, 11]),
 ];
+
+/// One transcription model a provider offers by name, so a person can pick
+/// it beside the provider's default. The name is the provider's own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProviderTranscriptionModel {
+    /// The id sent as the request's `model`.
+    pub id: &'static str,
+    pub name: &'static str,
+    /// Words wrong on the same three clips as [`measured_transcription`],
+    /// or `None` when nobody has measured this model here.
+    pub measured_words_wrong: Option<[u16; 3]>,
+}
+
+/// Mistral's batch transcription models, measured in `docs/benchmarks.md`,
+/// "Voxtral Transcribe 3 on Mistral's API (2026-12-11)", with no dictionary
+/// sent. Mini comes first because it is the one a choice with no model runs
+/// on (`macalla_engines::cloud::MISTRAL`'s `default_model`). The `realtime`
+/// models are left out: they need a streaming endpoint Macalla does not use.
+const MISTRAL_TRANSCRIPTION_MODELS: &[ProviderTranscriptionModel] = &[
+    ProviderTranscriptionModel {
+        id: "voxtral-mini-transcribe-3",
+        name: "Voxtral Mini Transcribe 3",
+        measured_words_wrong: Some([0, 4, 14]),
+    },
+    ProviderTranscriptionModel {
+        id: "voxtral-small-transcribe-3",
+        name: "Voxtral Small Transcribe 3",
+        measured_words_wrong: Some([0, 2, 9]),
+    },
+];
+
+/// The models `provider_id` offers for transcription by name, default
+/// first, or an empty list for a provider that runs one fixed model (or,
+/// like OpenRouter, lists its own).
+pub fn provider_transcription_models(provider_id: &str) -> &'static [ProviderTranscriptionModel] {
+    match provider_id {
+        "mistral" => MISTRAL_TRANSCRIPTION_MODELS,
+        _ => &[],
+    }
+}
+
+/// Whether a transcription choice of `provider_id` may carry `model`: no
+/// model always (the provider's default), and for a provider with a list,
+/// only a model on it. A provider without a list takes whatever its own
+/// picker chose, as before.
+pub fn provider_accepts_transcription_model(provider_id: &str, model: Option<&str>) -> bool {
+    let offered = provider_transcription_models(provider_id);
+    match model {
+        None => true,
+        Some(_) if offered.is_empty() => true,
+        Some(model) => offered.iter().any(|m| m.id == model),
+    }
+}
 
 /// The measured words-wrong triple for `id`, an engine or provider id, or
 /// `None` when nobody has measured it here (OpenRouter, or a future engine).
@@ -1579,6 +1641,67 @@ mod tests {
         assert_eq!(measured_transcription("elevenlabs"), Some([0, 0, 5]));
         assert_eq!(measured_transcription("openrouter"), None);
         assert_eq!(measured_transcription("watson"), None);
+    }
+
+    // --------------------------------------------- provider_transcription_models
+
+    #[test]
+    fn mistral_offers_mini_and_small_transcribe_3_with_mini_first() {
+        let ids: Vec<&str> = provider_transcription_models("mistral")
+            .iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(
+            ids,
+            ["voxtral-mini-transcribe-3", "voxtral-small-transcribe-3"]
+        );
+    }
+
+    #[test]
+    fn each_offered_mistral_model_carries_its_own_measured_words_wrong() {
+        let measured: Vec<Option<[u16; 3]>> = provider_transcription_models("mistral")
+            .iter()
+            .map(|m| m.measured_words_wrong)
+            .collect();
+        assert_eq!(measured, [Some([0, 4, 14]), Some([0, 2, 9])]);
+    }
+
+    #[test]
+    fn a_provider_with_one_fixed_model_offers_no_list() {
+        assert!(provider_transcription_models("elevenlabs").is_empty());
+        assert!(provider_transcription_models("openrouter").is_empty());
+    }
+
+    #[cfg(feature = "cloud-transcription")]
+    #[test]
+    fn the_first_offered_model_is_the_one_a_choice_without_a_model_runs_on() {
+        for provider in providers::PROVIDERS {
+            if let Some(first) = provider_transcription_models(provider.id).first() {
+                let spec = match provider.id {
+                    "mistral" => &macalla_engines::cloud::MISTRAL,
+                    other => panic!("{other} offers models but has no spec in this test"),
+                };
+                assert_eq!(spec.default_model, Some(first.id), "{}", provider.id);
+            }
+        }
+    }
+
+    #[test]
+    fn a_model_outside_a_providers_list_is_refused_and_one_inside_it_is_accepted() {
+        assert!(provider_accepts_transcription_model("mistral", None));
+        assert!(provider_accepts_transcription_model(
+            "mistral",
+            Some("voxtral-small-transcribe-3")
+        ));
+        assert!(!provider_accepts_transcription_model(
+            "mistral",
+            Some("voxtral-mini-latest")
+        ));
+        // No list: whatever the caller chose, as before (OpenRouter's own picker).
+        assert!(provider_accepts_transcription_model(
+            "openrouter",
+            Some("any/model")
+        ));
     }
 
     // --------------------------------------------------------- cleanup_options

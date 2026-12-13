@@ -80,7 +80,13 @@ pub(crate) fn parse_openai_detail(raw: &str) -> ProviderDetail {
     let Ok(value) = serde_json::from_str::<Value>(raw) else {
         return ProviderDetail::default();
     };
-    let error = value.get("error");
+    // Mistral sends the same fields flat, beside `"object": "error"`, with
+    // no `error` object (its chat completions refusals, 2026-12-11).
+    let flat = value.get("object").and_then(Value::as_str) == Some("error");
+    let error = value
+        .get("error")
+        .filter(|e| e.is_object())
+        .or(flat.then_some(&value));
     let field = |name: &str| {
         error
             .and_then(|e| e.get(name))
@@ -187,6 +193,34 @@ pub(crate) fn status_message(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mistrals_flat_error_body_is_read_like_openais_nested_one() {
+        // Mistral's chat completions refusal, 2026-12-11: no `error` object,
+        // the fields at the top level beside `"object": "error"`.
+        let raw = serde_json::json!({
+            "object": "error",
+            "message": "reasoning_effort is not enabled for this model",
+            "type": "invalid_request_invalid_args",
+            "param": null,
+            "code": "3051",
+            "raw_status_code": 400
+        })
+        .to_string();
+        let detail = parse_openai_detail(&raw);
+        assert_eq!(
+            detail.message.as_deref(),
+            Some("reasoning_effort is not enabled for this model")
+        );
+        assert_eq!(detail.code.as_deref(), Some("3051"));
+        assert_eq!(detail.param, None);
+    }
+
+    #[test]
+    fn a_top_level_message_without_object_error_is_not_read() {
+        let raw = serde_json::json!({"message": "hello", "code": "1"}).to_string();
+        assert_eq!(parse_openai_detail(&raw), ProviderDetail::default());
+    }
 
     #[test]
     fn openai_shaped_fields_are_read_and_sanitised() {

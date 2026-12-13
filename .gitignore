@@ -58,3 +58,11 @@ docs/sampletext-*.mp3
 
 # Claude Code agent worktrees
 .claude/worktrees/
+
+# Large local material kept out of git (2026-12-11): icon-set archives. Other
+# large local folders are ignored by a .gitignore of their own under docs.
+docs/*.zip
+
+# Crash reports and voice-test logs: they carry this Mac's crash reporter key and
+# local paths.
+docs/bugs/

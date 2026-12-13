@@ -13,12 +13,14 @@
 include!("src/app_commands.rs");
 // The build's commit, for About and the log; see build_commit.rs.
 include!("../../build_commit.rs");
-// The Visual C++ runtime DLLs the Windows installer ships; see windows_runtime.rs.
+// The DLLs the Windows installer ships (the Visual C++ runtime and
+// transcribe.cpp's); see windows_runtime.rs.
 include!("windows_runtime.rs");
 
 fn main() {
     emit_build_commit();
     copy_windows_runtime();
+    stage_transcribe_runtime();
     tauri_build::try_build(
         tauri_build::Attributes::new()
             .app_manifest(tauri_build::AppManifest::new().commands(APP_COMMANDS)),

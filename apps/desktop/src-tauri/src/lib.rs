@@ -10,6 +10,7 @@
 mod about_words;
 #[cfg(target_os = "macos")]
 mod app_menu;
+mod cloud_words;
 mod command_error;
 mod commands;
 mod dictation;

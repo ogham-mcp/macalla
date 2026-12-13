@@ -20,6 +20,8 @@ mod session_lock;
 
 #[cfg(feature = "engine-cloud")]
 pub mod cloud;
+#[cfg(feature = "engine-cloud")]
+mod cloud_failure;
 #[cfg(feature = "engine-transcribe")]
 pub mod cohere;
 #[cfg(feature = "engine-cloud")]
@@ -32,6 +34,8 @@ pub mod nemotron;
 pub mod parakeet;
 #[cfg(feature = "engine-transcribe")]
 mod transcribe;
+#[cfg(feature = "engine-transcribe")]
+pub mod voxtral;
 #[cfg(feature = "engine-transcribe")]
 pub mod whisper;
 

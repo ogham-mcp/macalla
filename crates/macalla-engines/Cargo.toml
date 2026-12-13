@@ -35,6 +35,16 @@ dirs.workspace = true
 # pure Rust with no dependencies of its own.
 earshot.workspace = true
 
+# Windows x64: build the CPU code once per instruction-set level (baseline
+# x86-64 up to AVX-512) as loadable modules, and pick the best one the PC
+# has at startup. A static build is compiled for the build machine's own CPU
+# (ggml's GGML_NATIVE defaults on unless cross-compiling) and can crash on a
+# PC without those instructions. macOS needs none of this: transcribe-cpp
+# pins a portable CPU floor there itself. The modules must ship beside the
+# executable; apps/desktop stages them for the installer.
+[target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
+transcribe-cpp = { workspace = true, optional = true, features = ["dynamic-backends"] }
+
 [dev-dependencies]
 # To gzip-encode a fake server reply in the cap test below: pulled in
 # transitively already by ureq's own default `gzip` feature, so this adds no

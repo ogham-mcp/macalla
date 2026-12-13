@@ -578,7 +578,8 @@ export interface TranscriptionOptionView {
   detail: string | null;
   chosen: boolean;
   /** The catalogue id of the model a local engine runs on, or, for the chosen
-   * provider, its own model id when it has one (OpenRouter). Null otherwise. */
+   * provider, its own model id when the choice carries one (OpenRouter, or a
+   * model from `models` other than the default). Null otherwise. */
   model: string | null;
   /**
    * Words wrong across the everyday, technical and clinical clips (174
@@ -586,13 +587,24 @@ export interface TranscriptionOptionView {
    * this id.
    */
   measured_words_wrong: [number, number, number] | null;
+  /** The models a provider offers by name, default first; empty for a local
+   * engine and for a provider with one fixed model. */
+  models: ProviderModelView[];
+}
+
+/** Mirrors `src-tauri::commands::ProviderModelView`. */
+export interface ProviderModelView {
+  id: string;
+  name: string;
+  measured_words_wrong: [number, number, number] | null;
 }
 
 /** Mirrors `src-tauri::commands::TranscriptionChoice`. */
 export interface TranscriptionChoiceInput {
   source: "local" | "provider";
   id: string;
-  /** An OpenRouter model id. Ignored for every other provider. */
+  /** An OpenRouter model id, or one of a provider's own `models`; leave it
+   * out for the provider's default. Ignored for a local engine. */
   model?: string | null;
 }
 
@@ -812,6 +824,8 @@ export interface PoolOfferView {
   id: string;
   name: string;
   input_token_limit: number | null;
+  /** "Made by …, served by Mistral." for another company's model; null for the provider's own. */
+  served_by: string | null;
 }
 
 /** Mirrors `src-tauri::commands::PoolModelsView`. */

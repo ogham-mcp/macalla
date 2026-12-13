@@ -4719,10 +4719,16 @@ fn repeated_cloud_failure_notice(cloud: &CloudResult) -> Option<String> {
     }
     let name = macalla_session::providers::find(&cloud.provider)
         .map_or(cloud.provider.as_str(), |provider| provider.name);
+    let why = match &cloud.outcome {
+        CloudOutcome::Failed(reason) => crate::say::cloud_failure(reason),
+        // TimedOut is the only other outcome that reaches here (through
+        // `cloud_notice`), and the catalogue has its sentence.
+        _ => crate::cloud_words::reason(macalla_core::CloudReason::TimedOut).to_string(),
+    };
     Some(format!(
-        "{name} has failed {} times in a row, so nothing was pasted. Check its key under \
-         Models and your connection, or choose Local.",
-        cloud.failures_in_a_row
+        "{name} has failed {} times in a row, so nothing was pasted. {why} {}",
+        cloud.failures_in_a_row,
+        crate::cloud_words::USE_LOCAL_MEANWHILE
     ))
 }
 
@@ -10199,6 +10205,22 @@ mod tests {
              Providers on the Models page, and your connection."
         );
 
+        // Offline (2026-12-11: no network, and the notice said to check the
+        // key): the reason the adapter sorted, not the key.
+        let offline = cloud_failure(&result(CloudOutcome::Failed(CloudFailure::Transcribe(
+            macalla_core::Error::Cloud {
+                engine: "cloud-mistral",
+                reason: macalla_core::CloudReason::Offline,
+                message: "the request failed: io: failed to lookup address information".into(),
+            },
+        ))))
+        .expect("a failure is said");
+        assert_eq!(
+            offline,
+            "ElevenLabs could not transcribe that, so nothing was pasted. It could not be \
+             reached. Check your internet connection."
+        );
+
         let slow = cloud_failure(&result(CloudOutcome::TimedOut)).expect("a timeout is said");
         assert_eq!(
             slow,
@@ -10231,7 +10253,9 @@ mod tests {
             repeated_cloud_failure_notice(&result(macalla_session::REPEATED_CLOUD_FAILURES))
                 .expect("at the threshold, a stronger notice is emitted");
         assert!(
-            notice.contains("ElevenLabs") && notice.contains("Models") && notice.contains("Local"),
+            notice.contains("ElevenLabs")
+                && notice.contains("3 times in a row")
+                && notice.ends_with(crate::cloud_words::USE_LOCAL_MEANWHILE),
             "{notice}"
         );
     }

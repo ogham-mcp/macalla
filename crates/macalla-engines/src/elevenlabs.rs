@@ -55,7 +55,7 @@
 use crate::cloud::{encode_pcm_s16le, primary_subtag, Multipart};
 use macalla_core::audio::{AudioSegment, SAMPLE_RATE};
 use macalla_core::stt::{EngineCaps, SttContext, SttEngine, SttStream, Transcript};
-use macalla_core::{Error, Result};
+use macalla_core::{CloudReason, Error, Result};
 use std::time::Duration;
 
 const ENGINE_ID: &str = "cloud-elevenlabs";
@@ -128,6 +128,15 @@ impl ElevenLabsEngine {
     fn error(&self, message: String) -> Error {
         Error::Stt {
             engine: ENGINE_ID,
+            message,
+        }
+    }
+
+    /// A request that went out, or tried to, and brought back no transcript.
+    fn failed(&self, reason: CloudReason, message: String) -> Error {
+        Error::Cloud {
+            engine: ENGINE_ID,
+            reason,
             message,
         }
     }
@@ -236,7 +245,12 @@ impl SttEngine for ElevenLabsEngine {
             .header("xi-api-key", &self.key)
             .header("Content-Type", &content_type)
             .send(body)
-            .map_err(|e| self.error(format!("the request to {} failed: {e}", self.url)))?;
+            .map_err(|e| {
+                self.failed(
+                    crate::cloud_failure::from_transport(&e),
+                    format!("the request to {} failed: {e}", self.url),
+                )
+            })?;
 
         let status = resp.status();
         // `.reader()` decodes gzip/brotli before read_capped ever sees a
@@ -247,10 +261,18 @@ impl SttEngine for ElevenLabsEngine {
             reader,
             crate::cloud::TRANSCRIPTION_REPLY_LIMIT,
         )
-        .map_err(|e| self.error(format!("reading the reply from {}: {e}", self.url)))?;
+        .map_err(|e| {
+            self.failed(
+                CloudReason::BadReply,
+                format!("reading the reply from {}: {e}", self.url),
+            )
+        })?;
 
         if !status.is_success() {
-            return Err(self.error(error_message(status.as_u16(), &raw)));
+            return Err(self.failed(
+                crate::cloud_failure::from_status(status.as_u16(), &raw),
+                error_message(status.as_u16(), &raw),
+            ));
         }
         if status.as_u16() == 202 {
             return Err(self.error(
@@ -258,8 +280,12 @@ impl SttEngine for ElevenLabsEngine {
             ));
         }
 
-        let text = reply_text(&raw)
-            .ok_or_else(|| self.error(format!("the reply from {} had no text in it", self.url)))?;
+        let text = reply_text(&raw).ok_or_else(|| {
+            self.failed(
+                CloudReason::BadReply,
+                format!("the reply from {} had no text in it", self.url),
+            )
+        })?;
 
         Ok(Transcript {
             text,
@@ -610,6 +636,48 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("202"), "{err}");
         server.join().unwrap();
+    }
+
+    #[test]
+    fn a_payment_required_reply_is_out_of_credit() {
+        // ElevenLabs documents 402 `payment_required` for insufficient credits.
+        let body =
+            serde_json::json!({ "detail": { "message": "insufficient credits" } }).to_string();
+        let (address, server) = serve_once("402 Payment Required", body);
+        let err = engine(address, "key")
+            .transcribe(&segment(), &SttContext::default())
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::Cloud {
+                    reason: macalla_core::CloudReason::OutOfCredit,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_connection_nobody_answers_is_offline() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        let err = engine(address, "key")
+            .transcribe(&segment(), &SttContext::default())
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::Cloud {
+                    reason: macalla_core::CloudReason::Offline,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
     }
 
     #[test]

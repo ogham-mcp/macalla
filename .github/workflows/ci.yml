@@ -41,6 +41,50 @@ env:
   # warnings on its own, across all targets, which is what this was for.
 
 jobs:
+  # A pull request that touches only documentation runs lint and cargo audit
+  # and skips the build jobs, which take minutes on our own runners and cannot
+  # be affected by prose. "Documentation" is anything under docs/ and any
+  # Markdown file, except THIRD-PARTY-NOTICES.md: tauri.conf.json bundles it
+  # into the app, so a change to it is a change to the build. If any other
+  # Markdown file is ever read by code (include_str!, a bundled resource, a
+  # test fixture), add it to that exception too.
+  #
+  # Pushes to main and manual runs always count as code, so main is always
+  # tested whole. Any failure to work out the file list also counts as code:
+  # the safe direction is to run too much, never too little.
+  #
+  # The skip is done with `if:` on each job rather than `paths-ignore` on the
+  # workflow, so a skipped job still reports a status. A required status check
+  # that never reports blocks the merge forever.
+  changes:
+    name: what changed
+    runs-on: [self-hosted, Linux, macalla]
+    outputs:
+      code: ${{ steps.classify.outputs.code }}
+    steps:
+      # Depth 2 is enough: a pull_request run checks out GitHub's merge commit,
+      # whose first parent is the base branch, so HEAD^1..HEAD is exactly what
+      # the pull request changes.
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: classify the changed files
+        id: classify
+        run: |
+          code=true
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ] \
+            && files=$(git -c core.quotePath=false diff --name-only HEAD^1 HEAD) \
+            && [ -n "$files" ]; then
+            others=$(grep -vE '^docs/|\.md$' <<< "$files" || true)
+            notices=$(grep -x 'THIRD-PARTY-NOTICES.md' <<< "$files" || true)
+            if [ -z "$others" ] && [ -z "$notices" ]; then
+              code=false
+            fi
+          fi
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          echo "Changed files count as code: $code"
+
   # Nothing in crates/ may be macOS-only. This runs the same checks on all
   # three OSes so a platform assumption fails here rather than in Phase 2.
   #
@@ -52,7 +96,8 @@ jobs:
   test:
     name: test (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
-    if: github.event_name != 'workflow_dispatch'
+    needs: changes
+    if: github.event_name != 'workflow_dispatch' && needs.changes.outputs.code == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -115,7 +160,16 @@ jobs:
         with:
           toolchain: stable
           components: rustfmt, clippy
+      # Only main saves the cache; pull requests restore main's and never
+      # upload their own. Each pull request used to save a copy of every job's
+      # cache under its own ref, which no other pull request can read: the
+      # headless-core job spent five minutes of a nine-minute run uploading
+      # 700 MB, and the copies pushed the repository past GitHub's 10 GB cache
+      # limit, which evicts the caches that main's runs need. Same on every
+      # rust-cache step below.
       - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: cargo fmt
         run: cargo fmt --all -- --check
       - name: cargo clippy
@@ -132,6 +186,8 @@ jobs:
   test-windows:
     name: test (windows)
     runs-on: [self-hosted, Windows, macalla]
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -141,6 +197,8 @@ jobs:
           toolchain: stable
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: cargo clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: cargo test
@@ -178,6 +236,8 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: actions/setup-node@v7.2.0
         with:
           node-version: 22
@@ -240,17 +300,18 @@ jobs:
           if [ "$RUNNER_ENVIRONMENT" = "github-hosted" ]; then
             sudo apt-get update && sudo apt-get install -y shellcheck
           fi
-          git ls-files '*.sh' | xargs --no-run-if-empty shellcheck
+          git ls-files -z '*.sh' | xargs -0 --no-run-if-empty shellcheck
 
       - name: markdownlint
-        run: git ls-files '*.md' | xargs --no-run-if-empty npx --yes markdownlint-cli@0.49.1
+        run: git ls-files -z '*.md' | xargs -0 --no-run-if-empty npx --yes markdownlint-cli@0.49.1
 
   # The desktop app's TypeScript: strict, no `any`, and it must build. This is
   # the frontend half of what `cargo clippy` is for the Rust half.
   desktop-ui:
     name: desktop ui
     runs-on: [self-hosted, macOS, macalla]
-    if: github.event_name != 'workflow_dispatch'
+    needs: changes
+    if: github.event_name != 'workflow_dispatch' && needs.changes.outputs.code == 'true'
     defaults:
       run:
         working-directory: apps/desktop
@@ -284,7 +345,8 @@ jobs:
   headless-core:
     name: core builds with no audio stack
     runs-on: [self-hosted, macOS, macalla]
-    if: github.event_name != 'workflow_dispatch'
+    needs: changes
+    if: github.event_name != 'workflow_dispatch' && needs.changes.outputs.code == 'true'
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -294,6 +356,8 @@ jobs:
           toolchain: stable
           targets: x86_64-unknown-linux-gnu
       - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: cargo check -p macalla-core (linux target, no sysroot)
         run: cargo check -p macalla-core --target x86_64-unknown-linux-gnu
       # transcribe.cpp is built by cmake, and macalla-engines pulls
@@ -378,7 +442,8 @@ jobs:
   msrv:
     name: msrv (1.100)
     runs-on: [self-hosted, Linux, macalla]
-    if: github.event_name != 'workflow_dispatch'
+    needs: changes
+    if: github.event_name != 'workflow_dispatch' && needs.changes.outputs.code == 'true'
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -393,11 +458,13 @@ jobs:
         with:
           toolchain: "1.100"
       - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: cargo check --workspace on the declared minimum
         env:
           RUSTUP_TOOLCHAIN: "1.100"
         run: |
-          rustc --version | grep -q '^rustc 1\.100\.' || { echo "::error::expected rustc 1.100, got $(rustc --version)"; exit 1; }
+          grep -q '^rustc 1\.100\.' <<< "$(rustc --version)" || { echo "::error::expected rustc 1.100, got $(rustc --version)"; exit 1; }
           cargo check --workspace --all-targets
 
   # RustSec advisories against the lockfile. Separate job so a security finding
@@ -413,6 +480,8 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # Plain cargo-audit rather than rustsec/audit-check. The action's v2.0.0
       # tag still runs on Node 20 -- it reintroduced the exact deprecation this
       # workflow was cleaning up -- and it wants a token and `issues: write` to

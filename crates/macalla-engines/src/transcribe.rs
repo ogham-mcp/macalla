@@ -36,6 +36,7 @@ pub(crate) fn open(spec: &'static ModelSpec, path: &Path) -> Result<Box<dyn SttE
         Family::Nemotron => Box::new(crate::nemotron::NemotronEngine::load(path)?),
         Family::Whisper => Box::new(crate::whisper::WhisperEngine::load(spec, path)?),
         Family::CohereV2 => Box::new(crate::cohere::CohereEngine::load(spec, path)?),
+        Family::Voxtral => Box::new(crate::voxtral::VoxtralEngine::load(path)?),
     })
 }
 
@@ -57,6 +58,10 @@ pub(crate) fn load(path: &Path, engine: &'static str) -> Result<Loaded> {
     // Once, before any model exists, per its contract.
     static QUIET: std::sync::Once = std::sync::Once::new();
     QUIET.call_once(transcribe_cpp::disable_logging);
+    backends().map_err(|message| Error::Stt {
+        engine,
+        message: message.clone(),
+    })?;
     let started = std::time::Instant::now();
     let model = transcribe_cpp::Model::load(path).map_err(|e| Error::Stt {
         engine,
@@ -73,6 +78,30 @@ pub(crate) fn load(path: &Path, engine: &'static str) -> Result<Loaded> {
         "model loaded"
     );
     Ok(Loaded { model, session })
+}
+
+/// Register the compute backends, once per process, before the first model.
+///
+/// Where the build ships them as loadable modules (Windows x64), this loads
+/// them from the folder holding the transcribe.cpp library, the executable's
+/// own, and the CPU module picked is the best one this PC's processor runs.
+/// Elsewhere they are compiled in and this does nothing. The contract allows
+/// one attempt per process, so the outcome is kept and every later load
+/// gets the same answer.
+fn backends() -> std::result::Result<(), &'static String> {
+    static INIT: std::sync::OnceLock<std::result::Result<(), String>> = std::sync::OnceLock::new();
+    INIT.get_or_init(|| {
+        transcribe_cpp::init_backends_default()
+            .map_err(|e| format!("registering compute backends: {e}"))?;
+        let devices: Vec<String> = transcribe_cpp::devices()
+            .iter()
+            .map(|d| format!("{} ({})", d.name, d.description))
+            .collect();
+        tracing::info!(devices = ?devices, "compute devices");
+        Ok(())
+    })
+    .as_ref()
+    .map(|_| ())
 }
 
 /// A session for one-shot runs, the batch engines' path. One session is not

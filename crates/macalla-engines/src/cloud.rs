@@ -27,7 +27,7 @@
 
 use macalla_core::audio::{AudioSegment, SAMPLE_RATE};
 use macalla_core::stt::{EngineCaps, SttContext, SttEngine, SttStream, Transcript};
-use macalla_core::{Error, Result};
+use macalla_core::{CloudReason, Error, Result};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
@@ -128,7 +128,7 @@ fn openai_dictionary(model: &str) -> Option<Dictionary> {
 pub const MISTRAL: ProviderSpec = ProviderSpec {
     id: "cloud-mistral",
     url: "https://api.mistral.ai/v1/audio/transcriptions",
-    default_model: Some("voxtral-mini-latest"),
+    default_model: Some("voxtral-mini-transcribe-3"),
     language_field: |_model| "language",
     no_language: |_model| NoLanguage::Omit,
     dictionary: |_model| {
@@ -216,6 +216,10 @@ impl CloudEngine {
             agent: ureq::Agent::config_builder()
                 .timeout_connect(Some(CONNECT))
                 .timeout_global(Some(WHOLE_REQUEST))
+                // A refusal says why in its body (an unknown model, a key
+                // refused, a quota spent), and that body is unreadable once
+                // ureq has turned the status into an error.
+                .http_status_as_error(false)
                 .build()
                 .into(),
         }
@@ -238,6 +242,15 @@ impl CloudEngine {
     fn error(&self, message: String) -> Error {
         Error::Stt {
             engine: self.provider.id,
+            message,
+        }
+    }
+
+    /// A request that went out, or tried to, and brought back no transcript.
+    fn failed(&self, reason: CloudReason, message: String) -> Error {
+        Error::Cloud {
+            engine: self.provider.id,
+            reason,
             message,
         }
     }
@@ -327,21 +340,40 @@ impl SttEngine for CloudEngine {
             .header("Authorization", format!("Bearer {}", self.key))
             .header("Content-Type", &content_type)
             .send(body)
-            .map_err(|e| self.error(format!("the request to {} failed: {e}", self.provider.url)))?;
+            .map_err(|e| {
+                self.failed(
+                    crate::cloud_failure::from_transport(&e),
+                    format!("the request to {} failed: {e}", self.provider.url),
+                )
+            })?;
         // `.reader()` decodes gzip/brotli before read_capped ever sees a
         // byte, so the cap below is on the decoded body -- see
         // TRANSCRIPTION_REPLY_LIMIT's doc.
         let reader = response.body_mut().with_config().reader();
         let raw = macalla_core::bounded_read::read_capped(reader, TRANSCRIPTION_REPLY_LIMIT)
             .map_err(|e| {
-                self.error(format!("reading the reply from {}: {e}", self.provider.url))
+                self.failed(
+                    CloudReason::BadReply,
+                    format!("reading the reply from {}: {e}", self.provider.url),
+                )
             })?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(self.failed(
+                crate::cloud_failure::from_status(status.as_u16(), &raw),
+                format!(
+                    "{} refused the request: {}",
+                    self.provider.url,
+                    refusal_detail(status.as_u16(), &raw)
+                ),
+            ));
+        }
 
         let text = reply_text(&raw).ok_or_else(|| {
-            self.error(format!(
-                "the reply from {} had no text in it",
-                self.provider.url
-            ))
+            self.failed(
+                CloudReason::BadReply,
+                format!("the reply from {} had no text in it", self.provider.url),
+            )
         })?;
 
         Ok(Transcript {
@@ -350,6 +382,30 @@ impl SttEngine for CloudEngine {
             start_ms: audio.start_ms,
             end_ms: audio.start_ms + audio.duration_ms(),
         })
+    }
+}
+
+/// A refusal's status and the provider's own reason, for the log: OpenAI's
+/// nested `{"error": {"message"}}`, or Mistral's flat body, which has the
+/// message at the top level beside `"object": "error"`. Anything else is
+/// shown as it came, up to 300 characters. The request carried the key in a header and the body
+/// never echoes it.
+fn refusal_detail(status: u16, raw: &str) -> String {
+    let value = serde_json::from_str::<serde_json::Value>(raw).ok();
+    let message = value.as_ref().and_then(|v| {
+        let nested = v.get("error").and_then(|e| e.get("message"));
+        let flat = (v.get("object").and_then(|o| o.as_str()) == Some("error"))
+            .then(|| v.get("message"))
+            .flatten();
+        nested.or(flat).and_then(|m| m.as_str())
+    });
+    match message {
+        Some(message) => format!("HTTP {status}: {message}"),
+        // Capped: an error page can be a whole HTML document.
+        None => format!(
+            "HTTP {status}: {}",
+            raw.trim().chars().take(300).collect::<String>()
+        ),
     }
 }
 
@@ -735,6 +791,90 @@ mod tests {
     }
 
     #[test]
+    fn a_refusal_in_mistrals_flat_error_body_is_kept_without_the_key() {
+        // Mistral's shape, as its API answered an unknown model on 2026-12-12.
+        let body = serde_json::json!({
+            "object": "error",
+            "message": "Invalid model: not-a-model",
+            "type": "invalid_model",
+            "param": null,
+            "code": "1500",
+            "raw_status_code": 400
+        })
+        .to_string();
+        let (address, server) = serve_once("400 Bad Request", body);
+        let e = engine(&MISTRAL, address, "mistral-secret-key");
+        let err = e
+            .transcribe(&segment(), &SttContext::default())
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::Cloud {
+                    reason: CloudReason::Refused,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        let err = err.to_string();
+        assert!(err.contains("400"), "{err}");
+        assert!(err.contains("Invalid model: not-a-model"), "{err}");
+        assert!(!err.contains("mistral-secret-key"), "{err}");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_connection_nobody_answers_is_offline() {
+        // A port that was just closed: the connection is refused at once.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        let e = engine(&MISTRAL, address, "key");
+        let err = e
+            .transcribe(&segment(), &SttContext::default())
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::Cloud {
+                    reason: CloudReason::Offline,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn a_refusal_in_openais_nested_error_body_is_kept_without_the_key() {
+        let body = serde_json::json!({
+            "error": { "message": "Incorrect API key provided", "type": "invalid_request_error" }
+        })
+        .to_string();
+        let (address, server) = serve_once("401 Unauthorized", body);
+        let e = engine(&OPENAI, address, "sk-secret-key");
+        let err = e
+            .transcribe(&segment(), &SttContext::default())
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::Cloud {
+                    reason: CloudReason::KeyRefused,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        let err = err.to_string();
+        assert!(err.contains("401"), "{err}");
+        assert!(err.contains("Incorrect API key provided"), "{err}");
+        assert!(!err.contains("sk-secret-key"), "{err}");
+        server.join().unwrap();
+    }
+
+    #[test]
     fn openai_whisper_model_sends_singular_language_and_no_keywords_field() {
         let (address, server) = serve_once("200 OK", reply("hello there"));
         let e = engine(&OPENAI, address, "sk-test").with_model("whisper-1");
@@ -783,7 +923,7 @@ mod tests {
         let (_, sent) = server.join().unwrap();
         let body = body_text(&sent);
         assert!(
-            body.contains("name=\"model\"\r\n\r\nvoxtral-mini-latest"),
+            body.contains("name=\"model\"\r\n\r\nvoxtral-mini-transcribe-3"),
             "{body}"
         );
         assert!(!body.contains("name=\"language\""), "{body}");

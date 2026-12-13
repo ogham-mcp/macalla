@@ -258,11 +258,13 @@ impl Endpoint {
         // (`body.get("temperature")`, the reasoning effort `lower_reasoning`
         // reads), and changes it the moment it fires -- never gated on the
         // shared state, so two overlapping calls each decide from their own
-        // request only. Reasoning steps down none -> minimal -> no field,
-        // one step per value, because a model that is sent no field reasons
-        // at its default, and OpenAI's chat request schema gives `medium` as
-        // the default. That bounds every call to at most 4 sends: the
-        // first, one retry for temperature and two for reasoning -- fewer
+        // request only. Reasoning steps down none -> minimal -> low -> no
+        // field, one step per value, because a model that is sent no field
+        // reasons at its default, and OpenAI's chat request schema gives
+        // `medium` as the default; `low` is there for reasoning models whose
+        // lowest effort it is (Mistral's GLM 5.3 Flash). That bounds every
+        // call to at most 5 sends: the first, one retry for temperature and
+        // three for reasoning -- fewer
         // whenever a refusal's `param` rules a step out. The steps taken are
         // remembered for later calls only once a stepped request succeeds:
         // a refusal that no step cured says nothing about what the server
@@ -294,6 +296,26 @@ impl Endpoint {
                 continue;
             }
 
+            if refuses_reasoning(detail.param.as_deref())
+                && reasoning_not_enabled(detail.message.as_deref())
+            {
+                if let Some(level) = drop_reasoning(&mut body) {
+                    tracing::info!(
+                        status,
+                        url = %shown,
+                        model = %self.model,
+                        param = detail.param.as_deref(),
+                        code = detail.code.as_deref(),
+                        "the server takes no reasoning field for this model; \
+                         asking again without it"
+                    );
+                    provider_error::debug_provider_message(&shown, &self.model, status, &detail);
+                    lowered_to = Some(level);
+                    response = self.send(&body)?;
+                    continue;
+                }
+            }
+
             if refuses_reasoning(detail.param.as_deref()) {
                 if let Some(level) = lower_reasoning(&mut body) {
                     match level {
@@ -306,13 +328,22 @@ impl Endpoint {
                             "the server refused the request for no reasoning; \
                              asking again with minimal reasoning"
                         ),
-                        _ => tracing::info!(
+                        ReasoningLevel::Low => tracing::info!(
                             status,
                             url = %shown,
                             model = %self.model,
                             param = detail.param.as_deref(),
                             code = detail.code.as_deref(),
                             "the server refused the request for minimal reasoning; \
+                             asking again with low reasoning"
+                        ),
+                        _ => tracing::info!(
+                            status,
+                            url = %shown,
+                            model = %self.model,
+                            param = detail.param.as_deref(),
+                            code = detail.code.as_deref(),
+                            "the server refused the request for low reasoning; \
                              asking again without it"
                         ),
                     }
@@ -795,8 +826,13 @@ enum ReasoningLevel {
     None = 0,
     /// `effort: "minimal"`, after a server refused `"none"`.
     Minimal = 1,
-    /// No reasoning field, after a server refused `"minimal"` too.
-    Omitted = 2,
+    /// `effort: "low"`, after a server refused `"minimal"` too: Mistral
+    /// serves reasoning models whose lowest effort is `"low"` (GLM 5.3 Flash
+    /// on 2026-12-11), and dropping the field would have them reason at
+    /// length instead.
+    Low = 2,
+    /// No reasoning field, after a server refused `"low"` too.
+    Omitted = 3,
 }
 
 impl ReasoningLevel {
@@ -805,6 +841,7 @@ impl ReasoningLevel {
         match self {
             Self::None => Some("none"),
             Self::Minimal => Some("minimal"),
+            Self::Low => Some("low"),
             Self::Omitted => None,
         }
     }
@@ -860,7 +897,7 @@ impl LearnedStore {
 }
 
 /// The least reasoning a server has accepted, shared by overlapping calls.
-/// It only moves down the ladder (none, minimal, omitted): a writer that
+/// It only moves down the ladder (none, minimal, low, omitted): a writer that
 /// learned less never undoes one that learned more.
 #[derive(Default)]
 struct ReasoningFloor(AtomicU8);
@@ -870,6 +907,7 @@ impl ReasoningFloor {
         match self.0.load(Ordering::Relaxed) {
             0 => ReasoningLevel::None,
             1 => ReasoningLevel::Minimal,
+            2 => ReasoningLevel::Low,
             _ => ReasoningLevel::Omitted,
         }
     }
@@ -899,19 +937,26 @@ fn refuses_reasoning(param: Option<&str>) -> bool {
 }
 
 /// Take the request `body` one step down the reasoning ladder, from what it
-/// carries now: `"none"` becomes `"minimal"`, anything else drops the field.
+/// carries now: `"none"` becomes `"minimal"`, `"minimal"` becomes `"low"`,
+/// anything else drops the field.
 /// `None`, and the body unchanged, if it carries no reasoning field. Works on
 /// both shapes [`least_reasoning`] writes.
 fn lower_reasoning(body: &mut Value) -> Option<ReasoningLevel> {
     let path = ["/reasoning_effort", "/reasoning/effort"]
         .into_iter()
         .find(|path| body.pointer(path).is_some())?;
-    if let Some(effort) = body
-        .pointer_mut(path)
-        .filter(|e| e.as_str() == Some("none"))
-    {
-        *effort = json!("minimal");
-        return Some(ReasoningLevel::Minimal);
+    if let Some(effort) = body.pointer_mut(path) {
+        match effort.as_str() {
+            Some("none") => {
+                *effort = json!("minimal");
+                return Some(ReasoningLevel::Minimal);
+            }
+            Some("minimal") => {
+                *effort = json!("low");
+                return Some(ReasoningLevel::Low);
+            }
+            _ => {}
+        }
     }
     let fields = body.as_object_mut()?;
     fields.remove("reasoning");
@@ -919,8 +964,31 @@ fn lower_reasoning(body: &mut Value) -> Option<ReasoningLevel> {
     Some(ReasoningLevel::Omitted)
 }
 
-/// The request fields that ask for `effort` reasoning (`"none"` or
-/// `"minimal"`). OpenRouter takes one object and translates it for each
+/// Whether a refusal says the model takes no reasoning field at all, so
+/// stepping down [`lower_reasoning`]'s ladder would only collect more of the
+/// same refusal. Mistral's wording for a model without reasoning (Ministral
+/// 3B, 2026-12-11): "reasoning_effort is not enabled for this model", under
+/// the same code, 3051, as its refusal of one value of the field for a model
+/// that does reason, which lists the values it takes instead -- so the
+/// message, not the code, tells the two apart.
+fn reasoning_not_enabled(message: Option<&str>) -> bool {
+    message.is_some_and(|m| {
+        let m = m.to_ascii_lowercase();
+        m.contains("reasoning") && m.contains("not enabled")
+    })
+}
+
+/// Remove the reasoning field from the request `body`, both shapes
+/// [`least_reasoning`] writes. `None`, and the body unchanged, if it carries
+/// none.
+fn drop_reasoning(body: &mut Value) -> Option<ReasoningLevel> {
+    let fields = body.as_object_mut()?;
+    let had = fields.remove("reasoning").is_some() | fields.remove("reasoning_effort").is_some();
+    had.then_some(ReasoningLevel::Omitted)
+}
+
+/// The request fields that ask for `effort` reasoning (`"none"`,
+/// `"minimal"` or `"low"`). OpenRouter takes one object and translates it for each
 /// provider (<https://openrouter.ai/docs/use-cases/reasoning-tokens>), and
 /// `exclude` keeps any reasoning out of the reply. Ollama and other servers
 /// take the OpenAI-style field
@@ -942,9 +1010,29 @@ fn least_reasoning(url: &str, effort: &str) -> Value {
 /// The reply's text, without a leading `<think>...</think>` block: some
 /// servers leave a model's reasoning in the text, and some leave an empty block
 /// even with reasoning off, which the guard would reject as added markup.
+/// Mistral sends a reasoning model's reply as a list of parts, its thinking
+/// first; only the `text` parts are the reply, and a list with none has no
+/// text.
 fn reply_text(raw: &str) -> Option<String> {
     let reply: Value = serde_json::from_str(raw).ok()?;
-    let content = reply.pointer("/choices/0/message/content")?.as_str()?;
+    let content = reply.pointer("/choices/0/message/content")?;
+    let joined;
+    let content = match content {
+        Value::String(text) => text.as_str(),
+        Value::Array(parts) => {
+            let texts: Vec<&str> = parts
+                .iter()
+                .filter(|part| part.get("type").and_then(Value::as_str) == Some("text"))
+                .filter_map(|part| part.get("text").and_then(Value::as_str))
+                .collect();
+            if texts.is_empty() {
+                return None;
+            }
+            joined = texts.concat();
+            joined.as_str()
+        }
+        _ => return None,
+    };
     let start = content.trim_start();
     let text = start
         .strip_prefix("<think>")
@@ -1593,8 +1681,9 @@ mod tests {
     }
 
     #[test]
-    fn a_model_that_refuses_none_and_minimal_goes_without_the_field() {
+    fn a_model_that_refuses_none_minimal_and_low_goes_without_the_field() {
         let (address, server) = serve(vec![
+            ("400 Bad Request", refuses_param("reasoning_effort")),
             ("400 Bad Request", refuses_param("reasoning_effort")),
             ("400 Bad Request", refuses_param("reasoning_effort")),
             ("200 OK", reply("Review the spec.")),
@@ -1607,11 +1696,105 @@ mod tests {
             None,
         ));
         let sent = server.join().unwrap();
-        assert_eq!(sent.len(), 4, "none, minimal, no field, then no field");
+        assert_eq!(sent.len(), 5, "none, minimal, low, no field, then no field");
         assert_eq!(effort(&sent[0].1), Some("none"));
         assert_eq!(effort(&sent[1].1), Some("minimal"));
-        assert!(sent[2].1.get("reasoning_effort").is_none(), "{}", sent[2].1);
+        assert_eq!(effort(&sent[2].1), Some("low"));
         assert!(sent[3].1.get("reasoning_effort").is_none(), "{}", sent[3].1);
+        assert!(sent[4].1.get("reasoning_effort").is_none(), "{}", sent[4].1);
+    }
+
+    /// Mistral's refusal of an effort a model does not take, as its API sent
+    /// it on 2026-12-11 for zai-glm-5-3-flash: no `error` wrapper, and
+    /// `param: null`.
+    fn mistral_refuses_effort(effort: &str) -> String {
+        json!({
+            "object": "error",
+            "message": format!(
+                "reasoning_effort '{effort}' is not supported for this model; \
+                 supported values: ['low', 'high', 'max']"
+            ),
+            "type": "invalid_request_invalid_args",
+            "param": null,
+            "code": "3051",
+            "raw_status_code": 400
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn a_model_that_refuses_none_and_minimal_is_asked_for_low_before_no_field() {
+        let (address, server) = serve(vec![
+            ("400 Bad Request", mistral_refuses_effort("none")),
+            ("400 Bad Request", mistral_refuses_effort("minimal")),
+            ("200 OK", reply("Review the spec.")),
+            ("200 OK", reply("Ship it.")),
+        ]);
+        two_enhances(&Endpoint::new_in(
+            &LearnedStore::default(),
+            &address,
+            "zai-glm-5-3-flash",
+            None,
+        ));
+        let sent = server.join().unwrap();
+        assert_eq!(sent.len(), 4, "none, minimal, low, then low again");
+        assert_eq!(effort(&sent[0].1), Some("none"));
+        assert_eq!(effort(&sent[1].1), Some("minimal"));
+        assert_eq!(effort(&sent[2].1), Some("low"), "{}", sent[2].1);
+        assert_eq!(effort(&sent[3].1), Some("low"), "{}", sent[3].1);
+    }
+
+    /// Mistral's refusal for a model with no reasoning at all (Ministral 3B,
+    /// 2026-12-11): the same code as [`mistral_refuses_effort`], but no
+    /// value of the field is accepted.
+    fn mistral_reasoning_not_enabled() -> String {
+        json!({
+            "object": "error",
+            "message": "reasoning_effort is not enabled for this model",
+            "type": "invalid_request_invalid_args",
+            "param": null,
+            "code": "3051",
+            "raw_status_code": 400
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn a_model_with_reasoning_not_enabled_drops_the_field_after_one_refusal() {
+        let (address, server) = serve(vec![
+            ("400 Bad Request", mistral_reasoning_not_enabled()),
+            ("200 OK", reply("Review the spec.")),
+            ("200 OK", reply("Ship it.")),
+        ]);
+        two_enhances(&Endpoint::new_in(
+            &LearnedStore::default(),
+            &address,
+            "ministral-3b-latest",
+            None,
+        ));
+        let sent = server.join().unwrap();
+        assert_eq!(sent.len(), 3, "none, then no field, then no field again");
+        assert_eq!(effort(&sent[0].1), Some("none"));
+        assert_eq!(effort(&sent[1].1), None, "{}", sent[1].1);
+        assert_eq!(effort(&sent[2].1), None, "{}", sent[2].1);
+    }
+
+    #[test]
+    fn a_reply_in_thinking_and_text_parts_is_read_as_its_text_parts() {
+        // Mistral's shape for a model that reasons: `content` is a list of
+        // parts, the thinking first.
+        let raw = json!({"choices": [{"message": {"role": "assistant", "content": [
+            {"type": "thinking", "thinking": [{"type": "text", "text": "The user wants capitals."}]},
+            {"type": "text", "text": "Ship it."}
+        ]}}]})
+        .to_string();
+        assert_eq!(reply_text(&raw).as_deref(), Some("Ship it."));
+
+        let no_text = json!({"choices": [{"message": {"content": [
+            {"type": "thinking", "thinking": [{"type": "text", "text": "Hmm."}]}
+        ]}}]})
+        .to_string();
+        assert_eq!(reply_text(&no_text), None, "thinking alone is not a reply");
     }
 
     #[test]
@@ -1645,8 +1828,9 @@ mod tests {
     }
 
     #[test]
-    fn a_model_that_refuses_none_minimal_and_temperature_is_answered_by_the_fourth_send() {
+    fn a_model_that_refuses_every_effort_and_temperature_is_answered_by_the_fifth_send() {
         let (address, server) = serve(vec![
+            ("400 Bad Request", refuses_param("reasoning_effort")),
             ("400 Bad Request", refuses_param("reasoning_effort")),
             ("400 Bad Request", refuses_param("reasoning_effort")),
             ("400 Bad Request", refuses_param("temperature")),
@@ -1662,14 +1846,15 @@ mod tests {
         let sent = server.join().unwrap();
         assert_eq!(
             sent.len(),
-            5,
-            "four sends for the first call, one for the next"
+            6,
+            "five sends for the first call, one for the next"
         );
         assert_eq!(effort(&sent[0].1), Some("none"));
         assert_eq!(effort(&sent[1].1), Some("minimal"));
-        assert!(sent[2].1.get("reasoning_effort").is_none(), "{}", sent[2].1);
-        assert_eq!(sent[2].1["temperature"], 0);
-        for (_, body) in &sent[3..] {
+        assert_eq!(effort(&sent[2].1), Some("low"));
+        assert!(sent[3].1.get("reasoning_effort").is_none(), "{}", sent[3].1);
+        assert_eq!(sent[3].1["temperature"], 0);
+        for (_, body) in &sent[4..] {
             assert!(body.get("reasoning_effort").is_none(), "{body}");
             assert!(body.get("temperature").is_none(), "{body}");
         }
@@ -1682,6 +1867,11 @@ mod tests {
         assert_eq!(
             body,
             json!({"reasoning": {"effort": "minimal", "exclude": true}})
+        );
+        assert!(lower_reasoning(&mut body) == Some(ReasoningLevel::Low));
+        assert_eq!(
+            body,
+            json!({"reasoning": {"effort": "low", "exclude": true}})
         );
         assert!(lower_reasoning(&mut body) == Some(ReasoningLevel::Omitted));
         assert_eq!(body, json!({}));
@@ -1716,6 +1906,7 @@ mod tests {
         );
         let (address, server) = serve(vec![
             ("400 Bad Request", body.clone()),
+            ("400 Bad Request", body.clone()),
             ("400 Bad Request", body),
             ("200 OK", reply("Review the spec.")),
         ]);
@@ -1723,12 +1914,13 @@ mod tests {
         crate::test_support::with_capture(capture, || {
             endpoint.enhance(&item(marker), &[]).unwrap();
         });
-        assert_eq!(server.join().unwrap().len(), 3);
+        assert_eq!(server.join().unwrap().len(), 4);
 
         let events = events.lock().unwrap();
         for line in [
             "the server refused the request for no reasoning; asking again with minimal reasoning",
-            "the server refused the request for minimal reasoning; asking again without it",
+            "the server refused the request for minimal reasoning; asking again with low reasoning",
+            "the server refused the request for low reasoning; asking again without it",
         ] {
             let step = events
                 .iter()
@@ -1760,7 +1952,7 @@ mod tests {
             .iter()
             .filter(|e| e.fields.contains_key("provider_message"))
             .collect();
-        assert_eq!(debug.len(), 2, "one debug line per refused request");
+        assert_eq!(debug.len(), 3, "one debug line per refused request");
         assert!(debug
             .iter()
             .all(|e| e.level == tracing::Level::DEBUG
@@ -2203,6 +2395,10 @@ mod tests {
             ),
             (
                 "400 Bad Request",
+                openai_error("no", "reasoning_effort", "unsupported_value"),
+            ),
+            (
+                "400 Bad Request",
                 openai_error("no", "temperature", "unsupported_value"),
             ),
             ("200 OK", reply("Review the spec.")),
@@ -2226,8 +2422,8 @@ mod tests {
         );
 
         let sent = server.join().unwrap();
-        assert_eq!(sent.len(), 5, "four for the first, one for the rebuilt");
-        let last = &sent[4].1;
+        assert_eq!(sent.len(), 6, "five for the first, one for the rebuilt");
+        let last = &sent[5].1;
         assert!(last.get("reasoning_effort").is_none(), "{last}");
         assert!(last.get("temperature").is_none(), "{last}");
     }
@@ -2264,6 +2460,7 @@ mod tests {
             ("400 Bad Request", unrelated()),
             ("400 Bad Request", unrelated()),
             ("400 Bad Request", unrelated()),
+            ("400 Bad Request", unrelated()),
             ("200 OK", reply("Ship it.")),
         ]);
         let first = Endpoint::new_in(&store, &address, "gpt-5-mini", None);
@@ -2271,10 +2468,10 @@ mod tests {
         let rebuilt = Endpoint::new_in(&store, &address, "gpt-5-mini", None);
         rebuilt.enhance(&item("ship it"), &[]).unwrap();
         let sent = server.join().unwrap();
-        assert_eq!(sent.len(), 4, "three for the failed ladder, one after");
-        assert!(sent[2].1.get("reasoning_effort").is_none(), "{}", sent[2].1);
-        assert_eq!(sent[3].1["reasoning_effort"], "none", "{}", sent[3].1);
-        assert_eq!(sent[3].1["temperature"], 0, "{}", sent[3].1);
+        assert_eq!(sent.len(), 5, "four for the failed ladder, one after");
+        assert!(sent[3].1.get("reasoning_effort").is_none(), "{}", sent[3].1);
+        assert_eq!(sent[4].1["reasoning_effort"], "none", "{}", sent[4].1);
+        assert_eq!(sent[4].1["temperature"], 0, "{}", sent[4].1);
     }
 
     #[test]
@@ -2288,8 +2485,8 @@ mod tests {
             .enhance(&item("ship it"), &[])
             .unwrap();
         let sent = server.join().unwrap();
-        assert_eq!(sent[4].1["reasoning_effort"], "none", "{}", sent[4].1);
-        assert_eq!(sent[4].1["temperature"], 0, "{}", sent[4].1);
+        assert_eq!(sent[5].1["reasoning_effort"], "none", "{}", sent[5].1);
+        assert_eq!(sent[5].1["temperature"], 0, "{}", sent[5].1);
 
         let (other, server) = serve_once("200 OK", reply("Ship it."));
         Endpoint::new_in(&store, &other, "gpt-5-mini", None)

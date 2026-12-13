@@ -84,3 +84,65 @@ fn windows_runtime_source() -> Option<std::path::PathBuf> {
         })
         .find(holds_all)
 }
+
+/// Where tauri.windows.conf.json expects transcribe.cpp's DLLs, relative to
+/// src-tauri; the installer puts its contents beside the executable.
+const TRANSCRIBE_RUNTIME_DIR: &str = "windows-runtime/transcribe";
+
+/// On Windows x64, copy transcribe.cpp's runtime DLLs into
+/// `windows-runtime/transcribe/`: the library itself, ggml's core, and one
+/// CPU module per instruction-set level, of which the app loads the best
+/// one the PC runs (see macalla-engines' Cargo.toml). transcribe-cpp reports
+/// their folders as build metadata, which reaches this crate because it
+/// depends on transcribe-cpp directly. The folder is emptied first, so a
+/// module dropped upstream never lingers in an installer. Fails the build
+/// when no CPU module is found, rather than producing an installer whose
+/// engines cannot start. Does nothing for any other target.
+fn stage_transcribe_runtime() {
+    use std::path::{Path, PathBuf};
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows")
+        || std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() != Ok("x86_64")
+    {
+        return;
+    }
+    println!("cargo:rerun-if-env-changed=DEP_TRANSCRIBE_CPP_RUNTIME_DIR");
+    println!("cargo:rerun-if-env-changed=DEP_TRANSCRIBE_CPP_MODULE_DIR");
+    let mut sources: Vec<PathBuf> = ["DEP_TRANSCRIBE_CPP_RUNTIME_DIR", "DEP_TRANSCRIBE_CPP_MODULE_DIR"]
+        .iter()
+        .filter_map(|key| std::env::var_os(key).map(PathBuf::from))
+        .collect();
+    sources.dedup();
+    if sources.is_empty() {
+        panic!(
+            "transcribe-cpp reported no runtime folder: it must be built with the \
+             `dynamic-backends` feature on Windows x64"
+        );
+    }
+    let dest = Path::new(TRANSCRIBE_RUNTIME_DIR);
+    let _ = std::fs::remove_dir_all(dest);
+    std::fs::create_dir_all(dest).expect("create windows-runtime/transcribe");
+    let mut copied = Vec::new();
+    for dir in &sources {
+        let entries = std::fs::read_dir(dir)
+            .unwrap_or_else(|e| panic!("reading {}: {e}", dir.display()));
+        for path in entries.filter_map(|e| e.ok().map(|e| e.path())) {
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !name.to_ascii_lowercase().ends_with(".dll") || copied.iter().any(|c| c == name) {
+                continue;
+            }
+            std::fs::copy(&path, dest.join(name))
+                .unwrap_or_else(|e| panic!("copying {}: {e}", path.display()));
+            copied.push(name.to_string());
+        }
+    }
+    let cpu_modules = copied.iter().filter(|n| n.to_ascii_lowercase().starts_with("ggml-cpu")).count();
+    if cpu_modules == 0 {
+        panic!("no ggml-cpu module among transcribe.cpp's DLLs in {sources:?}: {copied:?}");
+    }
+    println!(
+        "cargo:warning=staged {} transcribe.cpp DLL(s), {cpu_modules} CPU module(s)",
+        copied.len()
+    );
+}

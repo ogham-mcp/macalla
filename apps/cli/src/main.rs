@@ -295,7 +295,7 @@ enum Command {
         #[arg(long, value_enum)]
         cloud: Option<CloudProvider>,
         /// The provider's model, for example gpt-transcribe or
-        /// voxtral-mini-latest. OpenRouter has no default, so it needs one.
+        /// voxtral-small-transcribe-3. OpenRouter has no default, so it needs one.
         #[arg(long, requires = "cloud")]
         model: Option<String>,
         /// Read the provider's key from this environment variable instead of

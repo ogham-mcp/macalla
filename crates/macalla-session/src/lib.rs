@@ -6915,7 +6915,10 @@ mod tests {
     fn three_local_segments_out() -> (Session, Arc<Mutex<Vec<CleanupRequest>>>) {
         let (fake, requests) = FakeCleanup::new(
             |_, text| Ok(format!("{text},")),
-            |_| Duration::from_millis(400),
+            // SLOW, not a few hundred ms: at 400 ms the first segment came
+            // back inside the 300 ms budget plus a loaded runner's overrun,
+            // and the count below read 2 (CI, 2026-12-12).
+            |_| SLOW,
         );
         let s = cleaning(
             Lines {
