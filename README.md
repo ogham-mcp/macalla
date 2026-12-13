@@ -318,15 +318,16 @@ The app offers these engines:
 | Whisper medium | downloaded model, many languages |
 | Cohere Transcribe 2 Nano | downloaded model, 527 MB, 14 languages |
 | Cohere Transcribe 2 | downloaded model, 2352 MB, 14 languages |
+| Voxtral Mini 4B Realtime | downloaded model, Mac only, 2830 MB, 13 languages, shows words while you speak |
 
 Whisper large-v3-turbo, and Moonshine, a smaller model for older or low-end
 hardware, may come later.
 
-Voxtral is not offered on the Mac yet. It was one of the most accurate engines
-on technical terms, but it needs about 4.2 GB of memory at its peak, so the
-practical way to use it is through Mistral's API: choose Mistral as your cloud
-transcription service, or OpenRouter, which offers Voxtral transcription models
-too, with your own key.
+Voxtral Mini 4B Realtime is the largest: about 4.4 GB of memory while you
+dictate, so it is never the default. It is offered on the Mac only, because
+without a graphics card it is slower than speech. Mistral's other Voxtral
+models are available through its API: choose Mistral as your cloud
+transcription service, or OpenRouter, with your own key.
 
 Apple Speech needs nothing downloaded. Every other engine runs on a model file
 that Macalla fetches on demand, checks against its published SHA-256, and keeps
