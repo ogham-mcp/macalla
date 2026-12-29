@@ -28,7 +28,8 @@
 //! an indented code block inside the item, so an item's owner and its text,
 //! whichever opens the paragraph, are trimmed first. The other fields cannot
 //! open a block that way: the title is an ATX heading, whose leading spaces
-//! CommonMark drops; a turn's paragraph opens with its `Strong` name or its
+//! comrak writes as `&#32;` (since 1.4; before, CommonMark dropped them); a
+//! turn's paragraph opens with its `Strong` name or its
 //! `(time)`; and the out-of-date note is the app's own sentence. And a bare
 //! URL in any field is left alone: its text is its address, so nothing is
 //! hidden or changed.
@@ -48,6 +49,12 @@ use std::borrow::Cow;
 pub struct Document {
     /// The level-1 heading: a meeting's name, or a file's.
     pub title: String,
+    /// What the person wrote in My notes, as they typed it, read as Markdown
+    /// and written under [`Words::notes`] just before the transcript (see
+    /// `note_blocks` for what is kept as typed and what is made safe).
+    /// Empty or only whitespace writes neither the heading nor anything
+    /// else.
+    pub notes: String,
     pub turns: Vec<DocTurn>,
     pub summary: Option<DocSummary>,
     /// The summary was written before the transcript was corrected, so a
@@ -96,6 +103,8 @@ pub struct Words<'a> {
     pub key_points: &'a str,
     pub decisions: &'a str,
     pub action_items: &'a str,
+    /// The heading above the person's notes.
+    pub notes: &'a str,
     pub transcript: &'a str,
     /// A paragraph, written above a summary that is out of date.
     pub summary_out_of_date: &'a str,
@@ -118,8 +127,19 @@ fn bullet_list() -> NodeList {
 /// points, decisions and action items when there is one, each a level-2
 /// heading and a tight bullet list, with [`Words::summary_out_of_date`] as a
 /// paragraph above the first when [`Document::summary_out_of_date`] says so;
+/// then, when there are notes, a level-2 notes heading and their paragraphs;
 /// then a level-2 transcript heading and one paragraph per turn.
 pub fn write(doc: &Document, words: &Words<'_>) -> String {
+    build(doc, words, true)
+}
+
+/// [`write`] without the transcript: no heading for it and none of its
+/// turns, for a file that keeps the summary and the notes alone.
+pub fn write_without_transcript(doc: &Document, words: &Words<'_>) -> String {
+    build(doc, words, false)
+}
+
+fn build(doc: &Document, words: &Words<'_>, with_transcript: bool) -> String {
     let arena = Arena::new();
     let root = arena.alloc(NodeValue::Document.into());
 
@@ -169,26 +189,127 @@ pub fn write(doc: &Document, words: &Words<'_>) -> String {
         }
     }
 
-    root.append(heading_node(&arena, 2, words.transcript.to_string()));
-    for turn in &doc.turns {
-        let paragraph = arena.alloc(NodeValue::Paragraph.into());
-        match &turn.speaker {
-            Some(name) => {
-                let strong = arena.alloc(NodeValue::Strong(NodeStrong::default()).into());
-                strong.append(text_node(&arena, name.clone()));
-                paragraph.append(strong);
-                paragraph.append(text_node(&arena, format!(" ({}) ", clock(turn.start_ms))));
-            }
-            None => paragraph.append(text_node(&arena, format!("({}) ", clock(turn.start_ms)))),
+    if !doc.notes.trim().is_empty() {
+        root.append(heading_node(&arena, 2, words.notes.to_string()));
+        for block in note_blocks(&arena, &doc.notes) {
+            root.append(block);
         }
-        paragraph.append(text_node(&arena, turn.text.clone()));
-        root.append(paragraph);
+    }
+
+    if with_transcript {
+        root.append(heading_node(&arena, 2, words.transcript.to_string()));
+        for turn in &doc.turns {
+            let paragraph = arena.alloc(NodeValue::Paragraph.into());
+            match &turn.speaker {
+                Some(name) => {
+                    let strong = arena.alloc(NodeValue::Strong(NodeStrong::default()).into());
+                    strong.append(text_node(&arena, name.clone()));
+                    paragraph.append(strong);
+                    paragraph.append(text_node(&arena, format!(" ({}) ", clock(turn.start_ms))));
+                }
+                None => paragraph.append(text_node(&arena, format!("({}) ", clock(turn.start_ms)))),
+            }
+            paragraph.append(text_node(&arena, turn.text.clone()));
+            root.append(paragraph);
+        }
     }
 
     let mut out = String::new();
-    comrak::format_commonmark(root, &comrak::Options::default(), &mut out)
+    let mut options = comrak::Options::default();
+    // An unfenced code block is written as indented code, which a list
+    // before it reads as its own continuation.
+    options.render.prefer_fenced = true;
+    comrak::format_commonmark(root, &options, &mut out)
         .expect("formatting to a String never fails");
     out
+}
+
+/// The blocks of `notes` read as Markdown, ready to go under the notes
+/// heading. They are the person's own Markdown, so a list stays a list,
+/// `**bold**` stays bold, and `#tag`, `[[Link]]` and `- [ ] task` stay as
+/// typed. The writer would escape those (it escapes `#` and `[` wherever
+/// they could start something), so a block is written as its own lines,
+/// which the parser found the extent of, unless it holds something that
+/// could change the document around it. Then it goes through the writer,
+/// which keeps it safe at the cost of escaping its text:
+///
+/// - a heading, which goes down two levels (to at most 6), so a `# Title`
+///   in the notes sits under `## My notes` and never competes with the
+///   document's own outline, as does one inside a list or a quote;
+/// - raw HTML, which would put markup in the file, becomes plain text;
+/// - a code block, so one that is never closed cannot swallow the
+///   transcript after it, since the writer always closes it.
+///
+/// What this costs: a block that holds a heading, HTML or a code block is
+/// written with its text escaped, whole, even where only a part of it needed
+/// that, so `- a` beside a `# h` in one list comes out as `\- a`. Lines
+/// between blocks that are not a block, link reference definitions, are
+/// written as typed, in order.
+fn note_blocks<'a>(arena: &'a Arena<'a>, notes: &str) -> Vec<&'a AstNode<'a>> {
+    // A lone CR ends a line in Markdown too, which `lines` does not know.
+    let notes = notes.replace("\r\n", "\n").replace('\r', "\n");
+    let lines: Vec<&str> = notes.lines().collect();
+    let parsed = comrak::parse_document(arena, &notes, &comrak::Options::default());
+    let mut blocks = Vec::new();
+    // The first line (counting from 0) not yet written.
+    let mut next = 0;
+    let raw_lines = |blocks: &mut Vec<&'a AstNode<'a>>, from: usize, to: usize| {
+        let gap = lines.get(from..to.min(lines.len())).unwrap_or_default();
+        for run in gap.split(|line| line.trim().is_empty()) {
+            if !run.is_empty() {
+                blocks.push(arena.alloc(NodeValue::Raw(format!("{}\n\n", run.join("\n"))).into()));
+            }
+        }
+    };
+    for block in parsed.children().collect::<Vec<_>>() {
+        let at = block.data.borrow().sourcepos;
+        raw_lines(&mut blocks, next, at.start.line.saturating_sub(1));
+        next = at.end.line;
+        let needs_the_writer = block.descendants().any(|node| {
+            matches!(
+                node.data.borrow().value,
+                NodeValue::Heading(_)
+                    | NodeValue::HtmlBlock(_)
+                    | NodeValue::HtmlInline(_)
+                    | NodeValue::CodeBlock(_)
+            )
+        });
+        if needs_the_writer {
+            for node in block.descendants().collect::<Vec<_>>() {
+                make_safe(arena, node);
+            }
+            block.detach();
+            blocks.push(block);
+        } else {
+            let own = lines
+                .get(at.start.line.saturating_sub(1)..at.end.line.min(lines.len()))
+                .unwrap_or_default()
+                .join("\n");
+            // The writer adds nothing around a raw block.
+            blocks.push(arena.alloc(NodeValue::Raw(format!("{own}\n\n")).into()));
+        }
+    }
+    raw_lines(&mut blocks, next, lines.len());
+    blocks
+}
+
+/// One node of a note block that goes through the writer, made safe to
+/// write: see [`note_blocks`].
+fn make_safe<'a>(arena: &'a Arena<'a>, node: &'a AstNode<'a>) {
+    let mut data = node.data.borrow_mut();
+    match &mut data.value {
+        NodeValue::Heading(heading) => heading.level = (heading.level + 2).min(6),
+        NodeValue::HtmlInline(literal) => {
+            data.value = NodeValue::Text(std::mem::take(literal).into());
+        }
+        NodeValue::HtmlBlock(block) => {
+            let literal = std::mem::take(&mut block.literal);
+            data.value = NodeValue::Paragraph;
+            drop(data);
+            node.append(text_node(arena, literal.trim_end().to_string()));
+        }
+        _ => {}
+    }
 }
 
 /// A `NodeValue::Text` node holding exactly `value` and nothing else. This
@@ -232,6 +353,7 @@ mod tests {
         key_points: "Key points",
         decisions: "Decisions",
         action_items: "Action items",
+        notes: "My notes",
         transcript: "Transcript",
         summary_out_of_date: "This summary was written before the transcript was corrected, \
             so some quotes may no longer match it. Summarise again to bring it up to date.",
@@ -280,6 +402,7 @@ mod tests {
     /// label, one by its speaker, one by neither, and a time past an hour.
     fn golden_documents() -> Vec<(&'static str, Document)> {
         let rich = |out_of_date: bool| Document {
+            notes: String::new(),
             title: "Team Sync.m4a".into(),
             turns: vec![
                 turn(Some("Aoife Byrne"), 0, "We ship on Friday."),
@@ -348,6 +471,7 @@ mod tests {
             cases.push((
                 name,
                 Document {
+                    notes: String::new(),
                     title: (*h).into(),
                     turns: vec![turn(Some(h), 0, h), turn(Some(h), 1_000, h)],
                     summary: Some(DocSummary {
@@ -363,27 +487,31 @@ mod tests {
     }
 
     /// What the desktop app wrote for each of [`golden_documents`]' meetings
-    /// before the writer moved here.
+    /// before the writer moved here, with three changes from comrak 1.4's
+    /// writer: a space that opens or ends a heading's text, or ends a line,
+    /// is written as `&#32;` (hostile-0, -7 and -12), and a tab inside a
+    /// line is written as it is (hostile-13). The outline tests above read
+    /// each one back with the same shape.
     const GOLDEN: &[(&str, &str)] = &[
         ("rich-current", "# Team Sync.m4a\n\n## Key points\n\n- Ship on Friday. “We ship on Friday” (Aoife Byrne, 0:00)\n\n## Decisions\n\n- Aoife Byrne: Friday it is. “Agreed” (Others, 1:05)\n\n## Action items\n\n- Ciara: Confirm. “Late words” (1:02:05)\n\n## Transcript\n\n**Aoife Byrne** (0:00) We ship on Friday.\n\n**Others** (1:05) Agreed.\n\n(1:02:05) Late words.\n"),
         ("rich-out-of-date", "# Team Sync.m4a\n\nThis summary was written before the transcript was corrected, so some quotes may no longer match it. Summarise again to bring it up to date.\n\n## Key points\n\n- Ship on Friday. “We ship on Friday” (Aoife Byrne, 0:00)\n\n## Decisions\n\n- Aoife Byrne: Friday it is. “Agreed” (Others, 1:05)\n\n## Action items\n\n- Ciara: Confirm. “Late words” (1:02:05)\n\n## Transcript\n\n**Aoife Byrne** (0:00) We ship on Friday.\n\n**Others** (1:05) Agreed.\n\n(1:02:05) Late words.\n"),
         ("no-summary-flag-set", "# Team Sync.m4a\n\n## Transcript\n\n**Aoife Byrne** (0:00) We ship on Friday.\n\n**Others** (1:05) Agreed.\n\n(1:02:05) Late words.\n"),
         ("empty-summary-out-of-date", "# Team Sync.m4a\n\n## Transcript\n\n**Aoife Byrne** (0:00) We ship on Friday.\n\n**Others** (1:05) Agreed.\n\n(1:02:05) Late words.\n"),
         ("no-turns", "# Empty\n\n## Transcript\n"),
-        ("hostile-0", "# \\=== \n\nThis summary was written before the transcript was corrected, so some quotes may no longer match it. Summarise again to bring it up to date.\n\n## Key points\n\n- \\===: === “=== ” (=== )\n\n## Decisions\n\n- \\=== “=== ” (=== )\n\n## Transcript\n\n**===&#32;** (0:00) === \n\n**===&#32;** (0:01) === \n"),
+        ("hostile-0", "# \\===&#32;\n\nThis summary was written before the transcript was corrected, so some quotes may no longer match it. Summarise again to bring it up to date.\n\n## Key points\n\n- \\===: === “=== ” (=== )\n\n## Decisions\n\n- \\=== “=== ” (=== )\n\n## Transcript\n\n**===&#32;** (0:00) ===&#32;\n\n**===&#32;** (0:01) ===&#32;\n"),
         ("hostile-1", "# \\_\\_\\_\n\nThis summary was written before the transcript was corrected, so some quotes may no longer match it. Summarise again to bring it up to date.\n\n## Key points\n\n- \\_\\_\\_: \\_\\_\\_ “\\_\\_\\_” (\\_\\_\\_)\n\n## Decisions\n\n- \\_\\_\\_ “\\_\\_\\_” (\\_\\_\\_)\n\n## Transcript\n\n**\\_\\_\\_** (0:00) \\_\\_\\_\n\n**\\_\\_\\_** (0:01) \\_\\_\\_\n"),
         ("hostile-2", "# \\---\n\nThis summary was written before the transcript was corrected, so some quotes may no longer match it. Summarise again to bring it up to date.\n\n## Key points\n\n- \\---: --- “---” (---)\n\n## Decisions\n\n- \\--- “---” (---)\n\n## Transcript\n\n**---** (0:00) ---\n\n**---** (0:01) ---\n"),
         ("hostile-3", "# \\<pre\\>\n\nThis summary was written before the transcript was corrected, so some quotes may no longer match it. Summarise again to bring it up to date.\n\n## Key points\n\n- \\<pre\\>: \\<pre\\> “\\<pre\\>” (\\<pre\\>)\n\n## Decisions\n\n- \\<pre\\> “\\<pre\\>” (\\<pre\\>)\n\n## Transcript\n\n**\\<pre\\>** (0:00) \\<pre\\>\n\n**\\<pre\\>** (0:01) \\<pre\\>\n"),
         ("hostile-4", "# \\`\\`\\`\n\nThis summary was written before the transcript was corrected, so some quotes may no longer match it. Summarise again to bring it up to date.\n\n## Key points\n\n- \\`\\`\\`: \\`\\`\\` “\\`\\`\\`” (\\`\\`\\`)\n\n## Decisions\n\n- \\`\\`\\` “\\`\\`\\`” (\\`\\`\\`)\n\n## Transcript\n\n**\\`\\`\\`** (0:00) \\`\\`\\`\n\n**\\`\\`\\`** (0:01) \\`\\`\\`\n"),
         ("hostile-5", "# a&#10;    - nested\n\nThis summary was written before the transcript was corrected, so some quotes may no longer match it. Summarise again to bring it up to date.\n\n## Key points\n\n- a&#10;    - nested: a&#10;    - nested “a&#10;    - nested” (a&#10;    - nested)\n\n## Decisions\n\n- a&#10;    - nested “a&#10;    - nested” (a&#10;    - nested)\n\n## Transcript\n\n**a&#10;    - nested** (0:00) a&#10;    - nested\n\n**a&#10;    - nested** (0:01) a&#10;    - nested\n"),
         ("hostile-6", "# a&#13;\\# h\n\nThis summary was written before the transcript was corrected, so some quotes may no longer match it. Summarise again to bring it up to date.\n\n## Key points\n\n- a&#13;\\# h: a&#13;\\# h “a&#13;\\# h” (a&#13;\\# h)\n\n## Decisions\n\n- a&#13;\\# h “a&#13;\\# h” (a&#13;\\# h)\n\n## Transcript\n\n**a&#13;\\# h** (0:00) a&#13;\\# h\n\n**a&#13;\\# h** (0:01) a&#13;\\# h\n"),
-        ("hostile-7", "#  Aoife \n\nThis summary was written before the transcript was corrected, so some quotes may no longer match it. Summarise again to bring it up to date.\n\n## Key points\n\n- Aoife: Aoife “ Aoife ” ( Aoife )\n\n## Decisions\n\n- Aoife “ Aoife ” ( Aoife )\n\n## Transcript\n\n**&#32;Aoife&#32;** (0:00)  Aoife \n\n**&#32;Aoife&#32;** (0:01)  Aoife \n"),
+        ("hostile-7", "# &#32;Aoife&#32;\n\nThis summary was written before the transcript was corrected, so some quotes may no longer match it. Summarise again to bring it up to date.\n\n## Key points\n\n- Aoife: Aoife “ Aoife ” ( Aoife )\n\n## Decisions\n\n- Aoife “ Aoife ” ( Aoife )\n\n## Transcript\n\n**&#32;Aoife&#32;** (0:00)  Aoife&#32;\n\n**&#32;Aoife&#32;** (0:01)  Aoife&#32;\n"),
         ("hostile-8", "# Aoife\\\\\n\nThis summary was written before the transcript was corrected, so some quotes may no longer match it. Summarise again to bring it up to date.\n\n## Key points\n\n- Aoife\\\\: Aoife\\\\ “Aoife\\\\” (Aoife\\\\)\n\n## Decisions\n\n- Aoife\\\\ “Aoife\\\\” (Aoife\\\\)\n\n## Transcript\n\n**Aoife\\\\** (0:00) Aoife\\\\\n\n**Aoife\\\\** (0:01) Aoife\\\\\n"),
         ("hostile-9", "# \\*\\*bold\\*\\*\n\nThis summary was written before the transcript was corrected, so some quotes may no longer match it. Summarise again to bring it up to date.\n\n## Key points\n\n- \\*\\*bold\\*\\*: \\*\\*bold\\*\\* “\\*\\*bold\\*\\*” (\\*\\*bold\\*\\*)\n\n## Decisions\n\n- \\*\\*bold\\*\\* “\\*\\*bold\\*\\*” (\\*\\*bold\\*\\*)\n\n## Transcript\n\n**\\*\\*bold\\*\\*** (0:00) \\*\\*bold\\*\\*\n\n**\\*\\*bold\\*\\*** (0:01) \\*\\*bold\\*\\*\n"),
         ("hostile-10", "# \\[link\\](x)\n\nThis summary was written before the transcript was corrected, so some quotes may no longer match it. Summarise again to bring it up to date.\n\n## Key points\n\n- \\[link\\](x): \\[link\\](x) “\\[link\\](x)” (\\[link\\](x))\n\n## Decisions\n\n- \\[link\\](x) “\\[link\\](x)” (\\[link\\](x))\n\n## Transcript\n\n**\\[link\\](x)** (0:00) \\[link\\](x)\n\n**\\[link\\](x)** (0:01) \\[link\\](x)\n"),
         ("hostile-11", "# | a | b |&#10;|---|---|\n\nThis summary was written before the transcript was corrected, so some quotes may no longer match it. Summarise again to bring it up to date.\n\n## Key points\n\n- | a | b |&#10;|---|---|: | a | b |&#10;|---|---| “| a | b |&#10;|---|---|” (| a | b |&#10;|---|---|)\n\n## Decisions\n\n- | a | b |&#10;|---|---| “| a | b |&#10;|---|---|” (| a | b |&#10;|---|---|)\n\n## Transcript\n\n**| a | b |&#10;|---|---|** (0:00) | a | b |&#10;|---|---|\n\n**| a | b |&#10;|---|---|** (0:01) | a | b |&#10;|---|---|\n"),
-        ("hostile-12", "#     indented\n\nThis summary was written before the transcript was corrected, so some quotes may no longer match it. Summarise again to bring it up to date.\n\n## Key points\n\n- indented: indented “    indented” (    indented)\n\n## Decisions\n\n- indented “    indented” (    indented)\n\n## Transcript\n\n**&#32;   indented** (0:00)     indented\n\n**&#32;   indented** (0:01)     indented\n"),
-        ("hostile-13", "# &#9;code\n\nThis summary was written before the transcript was corrected, so some quotes may no longer match it. Summarise again to bring it up to date.\n\n## Key points\n\n- code: code “&#9;code” (&#9;code)\n\n## Decisions\n\n- code “&#9;code” (&#9;code)\n\n## Transcript\n\n**&#9;code** (0:00) &#9;code\n\n**&#9;code** (0:01) &#9;code\n"),
+        ("hostile-12", "# &#32;   indented\n\nThis summary was written before the transcript was corrected, so some quotes may no longer match it. Summarise again to bring it up to date.\n\n## Key points\n\n- indented: indented “    indented” (    indented)\n\n## Decisions\n\n- indented “    indented” (    indented)\n\n## Transcript\n\n**&#32;   indented** (0:00)     indented\n\n**&#32;   indented** (0:01)     indented\n"),
+        ("hostile-13", "# &#9;code\n\nThis summary was written before the transcript was corrected, so some quotes may no longer match it. Summarise again to bring it up to date.\n\n## Key points\n\n- code: code “\tcode” (\tcode)\n\n## Decisions\n\n- code “\tcode” (\tcode)\n\n## Transcript\n\n**&#9;code** (0:00) \tcode\n\n**&#9;code** (0:01) \tcode\n"),
     ];
 
     #[test]
@@ -531,6 +659,7 @@ mod tests {
 
     fn node_tree(out_of_date: bool) {
         let doc = Document {
+            notes: String::new(),
             title: "Team Sync.m4a".into(),
             turns: two_turns(),
             summary: Some(DocSummary {
@@ -641,6 +770,7 @@ mod tests {
     fn the_out_of_date_words_need_a_summary_to_sit_above() {
         for summary in [None, Some(DocSummary::default())] {
             let doc = Document {
+                notes: String::new(),
                 title: "Team Sync.m4a".into(),
                 turns: two_turns(),
                 summary,
@@ -655,6 +785,7 @@ mod tests {
     #[test]
     fn every_heading_and_the_note_are_the_callers_words() {
         let words = Words {
+            notes: "NOTES",
             key_points: "KP",
             decisions: "DE",
             action_items: "AI",
@@ -662,6 +793,7 @@ mod tests {
             summary_out_of_date: "OOD",
         };
         let doc = Document {
+            notes: String::new(),
             title: "T".into(),
             turns: two_turns(),
             summary: Some(DocSummary {
@@ -743,6 +875,7 @@ mod tests {
     fn keeps_its_shape_with_hostile_strings_in_every_field_at_once() {
         for hostile in HOSTILE_STRINGS {
             let doc = Document {
+                notes: String::new(),
                 title: (*hostile).to_string(),
                 turns: vec![turn(Some(hostile), 0, hostile)],
                 summary: Some(DocSummary {
@@ -794,6 +927,7 @@ mod tests {
 
     fn document_with_hostile_field(field: HostileField, hostile: &str) -> Document {
         let mut doc = Document {
+            notes: String::new(),
             title: "Team Sync.m4a".into(),
             turns: vec![turn(Some("Aoife Byrne"), 0, "We ship on Friday.")],
             summary: Some(DocSummary {
@@ -892,5 +1026,174 @@ mod tests {
         assert_eq!(clock(0), "0:00");
         assert_eq!(clock(65_999), "1:05");
         assert_eq!(clock(3_725_000), "1:02:05");
+    }
+    #[test]
+    fn notes_are_a_heading_and_paragraphs_just_before_the_transcript() {
+        let doc = Document {
+            title: "Team Sync".into(),
+            notes: "Ask about budget\nCall Ciara\n\n\n  Second thought\n".into(),
+            turns: two_turns(),
+            ..Document::default()
+        };
+        let markdown = write(&doc, &WORDS);
+        assert_eq!(
+            markdown,
+            "# Team Sync\n\n## My notes\n\nAsk about budget\nCall Ciara\n\n  Second thought\n\n\
+             ## Transcript\n\n**Aoife Byrne** (0:00) We ship on Friday.\n\n(0:04) Agreed.\n"
+        );
+        // Read back: title, notes heading, two paragraphs, transcript heading.
+        let arena = Arena::new();
+        let root = comrak::parse_document(&arena, &markdown, &comrak::Options::default());
+        let top: Vec<_> = root.children().collect();
+        assert_eq!(heading_text(top[1]), (2, "My notes".to_string()));
+        assert!(is_paragraph(top[2]) && is_paragraph(top[3]), "{markdown}");
+        assert_eq!(heading_text(top[4]), (2, "Transcript".to_string()));
+    }
+
+    #[test]
+    fn empty_notes_write_the_document_as_before() {
+        for (name, doc) in golden_documents() {
+            for notes in ["", " \n\n\t "] {
+                let with = Document {
+                    notes: notes.into(),
+                    ..doc.clone()
+                };
+                assert_eq!(write(&with, &WORDS), write(&doc, &WORDS), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn notes_come_after_the_summary_and_before_the_transcript() {
+        let (_, mut doc) = golden_documents().remove(0);
+        doc.notes = "Mine".into();
+        let markdown = write(&doc, &WORDS);
+        let at = |needle: &str| markdown.find(needle).unwrap_or(usize::MAX);
+        assert!(at("## Action items") < at("## My notes"), "{markdown}");
+        assert!(at("## My notes") < at("## Transcript"), "{markdown}");
+    }
+
+    /// Notes are Markdown, written into the document: whatever they hold,
+    /// the document keeps one level-1 heading (the title), its level-2
+    /// headings My notes and Transcript with the transcript last, and the
+    /// transcript's own paragraphs after the notes, intact.
+    #[test]
+    fn hostile_notes_cannot_change_the_documents_outline() {
+        let hostile_notes: Vec<String> = HOSTILE_STRINGS
+            .iter()
+            .map(|h| (*h).to_string())
+            .chain(
+                [
+                    "```\nnever closed",
+                    "<pre>\nnever closed",
+                    "# One\n## Two\n###### Six",
+                    "Setext\n===\n\nOther\n---",
+                    "<div>\n\n</div>\n<b>x</b>",
+                    "> quote\n\n---\n\n    indented",
+                    "- a\n\n```\n# Title\n```",
+                    "- a\n\n```\n## Transcript\n```",
+                    "- a\n\n~~~\nx\n===\n~~~",
+                    "1. a\n\n```\n# Title\n```",
+                ]
+                .map(String::from),
+            )
+            .collect();
+        for notes in hostile_notes {
+            let doc = Document {
+                title: "T".into(),
+                notes: notes.clone(),
+                turns: two_turns(),
+                ..Document::default()
+            };
+            let markdown = write(&doc, &WORDS);
+            let arena = Arena::new();
+            let root = comrak::parse_document(&arena, &markdown, &comrak::Options::default());
+            // Every heading anywhere, not only the top level's: a code block
+            // written as indented code can read back as part of a list.
+            let headings: Vec<(u8, String)> = root
+                .descendants()
+                .filter(|n| matches!(n.data.borrow().value, NodeValue::Heading(_)))
+                .map(heading_text)
+                .collect();
+            assert_eq!(
+                headings.iter().filter(|(level, _)| *level == 1).count(),
+                1,
+                "{notes:?}\n{markdown}"
+            );
+            let outline: Vec<_> = headings.iter().filter(|(level, _)| *level <= 2).collect();
+            assert_eq!(
+                outline,
+                [
+                    &(1, "T".to_string()),
+                    &(2, "My notes".to_string()),
+                    &(2, "Transcript".to_string())
+                ],
+                "{notes:?}\n{markdown}"
+            );
+            assert!(
+                markdown.ends_with(
+                    "## Transcript\n\n**Aoife Byrne** (0:00) We ship on Friday.\n\n(0:04) Agreed.\n"
+                ),
+                "{notes:?}\n{markdown}"
+            );
+            assert!(!has_shape(root, &Shape::HtmlBlock), "{notes:?}\n{markdown}");
+            assert!(
+                !has_shape(root, &Shape::HtmlInline),
+                "{notes:?}\n{markdown}"
+            );
+        }
+    }
+
+    #[test]
+    fn notes_headings_nest_under_my_notes() {
+        let doc = Document {
+            title: "T".into(),
+            notes: "# One\n\n##### Five\n\n###### Six".into(),
+            ..Document::default()
+        };
+        let markdown = write(&doc, &WORDS);
+        assert!(
+            markdown.contains("## My notes\n\n### One\n\n###### Five\n\n###### Six\n"),
+            "{markdown}"
+        );
+    }
+
+    #[test]
+    fn notes_written_as_markdown_survive_as_written() {
+        for notes in [
+            "- a\n  - b",
+            "#tag",
+            "[[Link]]",
+            "- [ ] task",
+            "**bold** and `code`",
+            "1. one\n2. two",
+            "- budget\n- ciara\n\nthen **ship**",
+        ] {
+            let doc = Document {
+                title: "T".into(),
+                notes: notes.into(),
+                ..Document::default()
+            };
+            let markdown = write(&doc, &WORDS);
+            let expected = format!("## My notes\n\n{notes}\n\n## Transcript");
+            assert!(markdown.contains(&expected), "{notes:?}\n{markdown}");
+        }
+    }
+    #[test]
+    fn link_reference_definitions_in_notes_are_written_as_typed() {
+        for notes in [
+            "[x]: http://example.com",
+            "see [x]\n\n[x]: http://example.com \"Title\"",
+            "[a]: /a\n[b]: /b\n\ntext\n\n[c]: /c",
+        ] {
+            let doc = Document {
+                title: "T".into(),
+                notes: notes.into(),
+                ..Document::default()
+            };
+            let markdown = write(&doc, &WORDS);
+            let expected = format!("## My notes\n\n{notes}\n\n## Transcript");
+            assert!(markdown.contains(&expected), "{notes:?}\n{markdown}");
+        }
     }
 }

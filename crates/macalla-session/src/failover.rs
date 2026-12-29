@@ -108,16 +108,29 @@ impl<T: Candidate> Failover<T> {
 
     /// Ask the members in order through `call` until one answers. `stop` is
     /// the flag of the work the pass serves: set, it ends the pass before the
-    /// next member is asked. The error after a pass with no answer is the last
-    /// member's own.
+    /// next member is asked. The error after a pass with no answer is the
+    /// first refused key, account or credit any member gave ([`refuses`]),
+    /// otherwise the last member's own.
     ///
     /// Log lines name the provider and model, and a failure's kind. Never a
     /// failure's message, which can carry a reply's body, and never the text.
     pub(crate) fn ask<R>(
         &self,
         stop: &AtomicBool,
-        mut call: impl FnMut(&T) -> macalla_core::Result<R>,
+        call: impl FnMut(&T) -> macalla_core::Result<R>,
     ) -> macalla_core::Result<R> {
+        self.ask_naming(stop, call).map_err(|(error, _)| error)
+    }
+
+    /// [`Failover::ask`], with the member whose error it is beside a pass
+    /// that ends without an answer: `None` when no member was asked at all.
+    /// The error is the first refused key, account or credit ([`refuses`])
+    /// if any member gave one, otherwise the last member's.
+    fn ask_naming<R>(
+        &self,
+        stop: &AtomicBool,
+        mut call: impl FnMut(&T) -> macalla_core::Result<R>,
+    ) -> Result<R, (macalla_core::Error, Option<&T>)> {
         let work = self.work.name();
         let mut failure = None;
         for (at, member) in self.members.iter().enumerate() {
@@ -153,14 +166,26 @@ impl<T: Candidate> Failover<T> {
                         error = error_kind(&error),
                         "{work} pool member failed; trying the next"
                     );
-                    failure = Some(error);
+                    // A refused key, account or credit is something the
+                    // person can fix, so it is kept ahead of anything a later
+                    // member fails with: a rate limit after it must not hide
+                    // it.
+                    if !failure.as_ref().is_some_and(|(kept, _)| refuses(kept)) {
+                        failure = Some((error, member));
+                    }
                 }
             }
         }
-        Err(failure.unwrap_or_else(|| macalla_core::Error::Enhance {
-            backend: "pool",
-            message: format!("no model in the {work} pool answered"),
-        }))
+        Err(match failure {
+            Some((error, member)) => (error, Some(member)),
+            None => (
+                macalla_core::Error::Enhance {
+                    backend: "pool",
+                    message: format!("no model in the {work} pool answered"),
+                },
+                None,
+            ),
+        })
     }
 }
 
@@ -171,14 +196,40 @@ impl Failover<Member> {
     }
 
     /// Clean up `blocks` with the first member that answers ([`Failover::ask`]).
+    /// A pass with no answer gives the error [`Failover::ask_naming`] keeps
+    /// (the first refusal, otherwise the last) beside the id of the member
+    /// that gave it, as [`crate::providers::PROVIDERS`] lists it, so a
+    /// refusal is pinned on the provider that sent it and not the first
+    /// ticked. `None` when no member was asked, or its id is not listed.
     pub(crate) fn enhance(
         &self,
         blocks: &[Block],
         terms: &[String],
         stop: &AtomicBool,
-    ) -> macalla_core::Result<Vec<Block>> {
-        self.ask(stop, |member| member.enhancer.enhance(blocks, terms))
+    ) -> Result<Vec<Block>, (macalla_core::Error, Option<&'static str>)> {
+        self.ask_naming(stop, |member| member.enhancer.enhance(blocks, terms))
+            .map_err(|(error, member)| {
+                let id = member
+                    .and_then(|m| crate::providers::find(&m.provider))
+                    .map(|p| p.id);
+                (error, id)
+            })
     }
+}
+
+/// Whether `error` is a provider refusing the key, the account or its
+/// credit: a failure the person can fix, not one that passes.
+fn refuses(error: &macalla_core::Error) -> bool {
+    use macalla_core::CloudReason;
+    matches!(
+        error,
+        macalla_core::Error::EnhanceRefused {
+            reason: CloudReason::KeyRefused
+                | CloudReason::AccountRefused
+                | CloudReason::OutOfCredit,
+            ..
+        }
+    )
 }
 
 /// A failure's kind, for a log line: a fixed label, never the message, which
@@ -188,18 +239,41 @@ fn error_kind(error: &macalla_core::Error) -> &'static str {
         macalla_core::Error::Audio(_) => "audio",
         macalla_core::Error::Stt { .. } | macalla_core::Error::Cloud { .. } => "transcription",
         macalla_core::Error::Enhance { message, .. } => enhance_kind(message),
+        macalla_core::Error::EnhanceRefused { reason, .. } => refused_kind(*reason),
+        macalla_core::Error::ReplyCut { .. } => "reply cut",
         macalla_core::Error::Unsupported { .. } => "unsupported",
         macalla_core::Error::SchemaVersion { .. } => "schema version",
         macalla_core::Error::History(_) => "history",
+        macalla_core::Error::Meetings(_) => "meetings",
         macalla_core::Error::Model(_) => "model file",
     }
 }
 
-/// A cleanup request's failure, read from the fixed wording the enhancers
-/// use for it: "the request to {url} failed: {cause}", where the cause is
-/// ureq's own error text ("http status: 401", "timeout: ...", "io: ..."),
-/// or "reading the reply from {url}: ..." and "the reply from {url} had no
-/// text in it". The labels are:
+/// A cleanup request's failure the enhancer already sorted
+/// ([`macalla_core::Error::EnhanceRefused`]), under the same labels
+/// [`enhance_kind`] reads from the wording of one it did not.
+fn refused_kind(reason: macalla_core::CloudReason) -> &'static str {
+    use macalla_core::CloudReason;
+    match reason {
+        CloudReason::KeyRefused | CloudReason::AccountRefused => "auth",
+        CloudReason::TimedOut => "timeout",
+        CloudReason::Offline => "network",
+        CloudReason::BadReply => "reply",
+        CloudReason::OutOfCredit
+        | CloudReason::RateLimited
+        | CloudReason::ProviderDown
+        | CloudReason::Refused => "http",
+    }
+}
+
+/// A cleanup request's failure the enhancer did not sort, read from the
+/// fixed wording the enhancers use for it. A refused status, a timeout or no
+/// connection from a chat request arrives sorted, as
+/// [`macalla_core::Error::EnhanceRefused`], and goes to [`refused_kind`];
+/// what is left here is "the request to {url} failed: {cause}", where the
+/// cause is ureq's own error text ("http status: 401", "timeout: ...",
+/// "io: ..."), or "reading the reply from {url}: ..." and "the reply from
+/// {url} had no text in it". The labels are:
 ///
 /// - `auth`: the provider refused the key (401 or 403);
 /// - `http`: any other status;
@@ -242,6 +316,79 @@ mod tests {
             message: format!(
                 "the request to https://api.example.com/v1/chat/completions failed: {cause}"
             ),
+        }
+    }
+
+    /// A server on this machine that answers one request with `status` and
+    /// `body`, reading the whole request first. The enhancers' own test
+    /// server is private to that crate, so this is the least of it again.
+    fn answer_once(status: &'static str, body: &'static str) -> String {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line.trim().is_empty() {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            let mut sent = vec![0; length];
+            reader.read_exact(&mut sent).unwrap();
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+        address
+    }
+
+    /// Mistral answered every cleanup request with this for an hour on
+    /// 2026-12-20, and the log called it `network`.
+    #[test]
+    fn a_401_from_an_endpoint_is_logged_as_auth() {
+        let address = answer_once("401 Unauthorized", r#"{"detail":"Unauthorized"}"#);
+        let endpoint =
+            macalla_enhancers::endpoint::Endpoint::new(&address, "model-x", Some("k".into()));
+        let blocks = vec![Block::Paragraph {
+            text: "ship the parser".into(),
+        }];
+        let error = endpoint.enhance(&blocks, &[]).unwrap_err();
+        assert_eq!(error_kind(&error), "auth", "{error}");
+    }
+
+    #[test]
+    fn a_sorted_failure_is_logged_by_its_reason_not_its_wording() {
+        use macalla_core::CloudReason;
+        let refused = |reason| macalla_core::Error::EnhanceRefused {
+            backend: "endpoint",
+            reason,
+            // Worded as nothing `enhance_kind` reads, so only the reason
+            // can decide the label.
+            message: "whatever the adapter said".into(),
+        };
+        for (reason, kind) in [
+            (CloudReason::KeyRefused, "auth"),
+            (CloudReason::AccountRefused, "auth"),
+            (CloudReason::TimedOut, "timeout"),
+            (CloudReason::Offline, "network"),
+            (CloudReason::BadReply, "reply"),
+            (CloudReason::OutOfCredit, "http"),
+            (CloudReason::RateLimited, "http"),
+            (CloudReason::ProviderDown, "http"),
+            (CloudReason::Refused, "http"),
+        ] {
+            assert_eq!(error_kind(&refused(reason)), kind, "{reason:?}");
         }
     }
 
@@ -293,8 +440,13 @@ mod tests {
 
     enum Answer {
         Fail,
+        /// Fail as an OpenAI-compatible endpoint does for a reply with no
+        /// text in it, in its exact words.
+        NoText,
         Unchanged,
         Changed(&'static str),
+        /// Fail as an enhancer does for a request it sorted into a reason.
+        Refused(macalla_core::CloudReason),
     }
 
     /// A model that counts its requests, answers as told, and can set the
@@ -329,6 +481,17 @@ mod tests {
                 Answer::Fail => Err(macalla_core::Error::Enhance {
                     backend: "fake",
                     message: "the server answered 503".to_string(),
+                }),
+                Answer::NoText => Err(macalla_core::Error::Enhance {
+                    backend: "openai-compatible",
+                    message: "the reply from https://openrouter.ai/api/v1/chat/completions \
+                              had no text in it"
+                        .to_string(),
+                }),
+                Answer::Refused(reason) => Err(macalla_core::Error::EnhanceRefused {
+                    backend: "fake",
+                    reason: *reason,
+                    message: "the request failed".to_string(),
                 }),
                 Answer::Unchanged => Ok(blocks.to_vec()),
                 Answer::Changed(text) => Ok(vec![paragraph(text)]),
@@ -378,6 +541,49 @@ mod tests {
         count.load(Ordering::Relaxed)
     }
 
+    /// The reason and member of a pass that ended without an answer.
+    fn refused_by(
+        reply: Result<Vec<Block>, (macalla_core::Error, Option<&'static str>)>,
+    ) -> (Option<macalla_core::CloudReason>, Option<&'static str>) {
+        match reply.unwrap_err() {
+            (macalla_core::Error::EnhanceRefused { reason, .. }, member) => (Some(reason), member),
+            (_, member) => (None, member),
+        }
+    }
+
+    #[test]
+    fn a_refused_key_ahead_of_a_rate_limit_is_what_the_pool_reports() {
+        use macalla_core::CloudReason;
+        let (first, _) = member("mistral", true, Answer::Refused(CloudReason::KeyRefused));
+        let (second, second_asked) =
+            member("openai", true, Answer::Refused(CloudReason::RateLimited));
+        let (third, _) = member("anthropic", true, Answer::Fail);
+        let pool = Failover::new(vec![first, second, third]);
+
+        let reply = pool.enhance(&heard(), &[], &AtomicBool::new(false));
+
+        assert_eq!(asked(&second_asked), 1, "the next member is still asked");
+        assert_eq!(
+            refused_by(reply),
+            (Some(CloudReason::KeyRefused), Some("mistral"))
+        );
+    }
+
+    #[test]
+    fn with_no_refusal_the_pool_reports_its_last_failure() {
+        use macalla_core::CloudReason;
+        let (first, _) = member("openai", true, Answer::Fail);
+        let (second, _) = member("mistral", true, Answer::Refused(CloudReason::RateLimited));
+        let pool = Failover::new(vec![first, second]);
+
+        let reply = pool.enhance(&heard(), &[], &AtomicBool::new(false));
+
+        assert_eq!(
+            refused_by(reply),
+            (Some(CloudReason::RateLimited), Some("mistral"))
+        );
+    }
+
     #[test]
     fn the_next_member_answers_when_the_first_fails() {
         let (first, first_asked) = member("openai", true, Answer::Fail);
@@ -388,6 +594,25 @@ mod tests {
 
         assert_eq!(reply.unwrap(), vec![paragraph("kubectl ran.")]);
         assert_eq!((asked(&first_asked), asked(&second_asked)), (1, 1));
+    }
+
+    #[test]
+    fn a_reply_with_no_text_makes_the_pool_ask_the_next_member_and_logs_as_reply() {
+        let (first, first_asked) = member("openrouter", true, Answer::NoText);
+        let (second, second_asked) = member("anthropic", true, Answer::Changed("kubectl ran."));
+        let pool = Failover::new(vec![first, second]);
+
+        let reply = pool.enhance(&heard(), &[], &AtomicBool::new(false));
+
+        assert_eq!(reply.unwrap(), vec![paragraph("kubectl ran.")]);
+        assert_eq!((asked(&first_asked), asked(&second_asked)), (1, 1));
+        let no_text = macalla_core::Error::Enhance {
+            backend: "openai-compatible",
+            message: "the reply from https://openrouter.ai/api/v1/chat/completions \
+                      had no text in it"
+                .to_string(),
+        };
+        assert_eq!(error_kind(&no_text), "reply");
     }
 
     #[test]

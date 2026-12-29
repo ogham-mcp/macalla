@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-library-empty-trash"
+description = "Enables the library_empty_trash command without any pre-configured scope."
+commands.allow = ["library_empty_trash"]
+
+[[permission]]
+identifier = "deny-library-empty-trash"
+description = "Denies the library_empty_trash command without any pre-configured scope."
+commands.deny = ["library_empty_trash"]

@@ -120,6 +120,43 @@ pub struct Capture {
     /// How many times the stream was rebuilt mid-capture. Non-zero means a
     /// short gap in the audio around the rebuild.
     reopens: u64,
+    /// Shared with every stream this capture builds, so a rebuild neither
+    /// resets the skipped count nor loses track of the time.
+    shared: Arc<Shared>,
+}
+
+/// What every stream one capture builds shares with the next. Written by the
+/// audio callback with relaxed atomic stores: no lock, nothing to wait for.
+#[derive(Debug)]
+struct Shared {
+    /// Frames owed as zeros, for [`Capture::skipped`].
+    skipped: AtomicU64,
+    /// Where the last stream whose [`CycleClock`] was set expected its next
+    /// cycle to start, in nanoseconds on the device's timeline, or
+    /// [`NO_CYCLE`] if no stream's clock has been set. A clock is set by a
+    /// second believed stamp, or, after a rebuild, by the first believable
+    /// stamp, which owed the gap ([`CycleClock::settled_next`]). The stream
+    /// a rebuild puts in its place owes the time from here to its own first
+    /// believable stamp as zeros. A stream rebuilt before its clock is set,
+    /// including one with no believable stamp yet, leaves the value as
+    /// it found it, so the one after owes from the last end that was set,
+    /// and owes again whatever that stream delivered: usually a cycle or
+    /// two, but all of its audio if none of its stamps was believable,
+    /// which can be many cycles. Each gap is still at most
+    /// [`MAX_GAP_SECONDS`], so the microphone runs ahead by at most that.
+    next_cycle: AtomicU64,
+}
+
+/// [`Shared::next_cycle`] before any stream has delivered a cycle.
+const NO_CYCLE: u64 = u64::MAX;
+
+impl Default for Shared {
+    fn default() -> Self {
+        Self {
+            skipped: AtomicU64::new(0),
+            next_cycle: AtomicU64::new(NO_CYCLE),
+        }
+    }
 }
 
 /// What to do about a fatal stream fault.
@@ -155,8 +192,34 @@ struct Built {
     channels: u16,
 }
 
+/// A ring holding `ring_seconds` of the device's audio, at least
+/// [`MIN_RING_SECONDS`], and the chain that drains it to 16 kHz mono. Apart from [`build_for`] so the
+/// reader's side is tested without a device.
+///
+/// What the ring drops when the reader falls behind comes back out of the
+/// chain as zeros of the same length, and so does any part of a skipped
+/// stretch that did not fit in the ring ([`CycleClock`]). A live meeting needs that: its
+/// turns are placed by sample count against the other voice's. Dictation
+/// does not mind: the zeros are silence where audio was lost either way,
+/// and its voice gate hears them as the room's quiet.
+fn chain_for(
+    input_rate: u32,
+    channels: u16,
+    ring_seconds: f32,
+) -> macalla_core::Result<(CaptureSink, CaptureChain)> {
+    let frames = (ring_seconds.max(MIN_RING_SECONDS) * input_rate as f32) as usize;
+    let (sink, source) = capture_ring(frames * channels as usize, channels);
+    let chain = CaptureChain::new(source, channels, input_rate)?.filling_overruns();
+    Ok((sink, chain))
+}
+
 /// Build a stream and its chain for the device's current default config.
-fn build_for(dev: &cpal::Device, device_name: &str, ring_seconds: f32) -> Result<Built> {
+fn build_for(
+    dev: &cpal::Device,
+    device_name: &str,
+    ring_seconds: f32,
+    shared: &Arc<Shared>,
+) -> Result<Built> {
     let supported = dev
         .default_input_config()
         .map_err(|e| Error::Audio(format!("{device_name}: default input config: {e}")))?;
@@ -165,9 +228,7 @@ fn build_for(dev: &cpal::Device, device_name: &str, ring_seconds: f32) -> Result
     let input_rate = config.sample_rate;
     let channels = config.channels;
 
-    let frames = (ring_seconds.max(1.0) * input_rate as f32) as usize;
-    let (sink, source) = capture_ring(frames * channels as usize, channels);
-    let chain = CaptureChain::new(source, channels, input_rate)
+    let (sink, chain) = chain_for(input_rate, channels, ring_seconds)
         .map_err(|e| Error::Audio(format!("{device_name}: {e}")))?;
 
     // NOT just a log line. On macOS cpal watches the device's nominal
@@ -185,11 +246,11 @@ fn build_for(dev: &cpal::Device, device_name: &str, ring_seconds: f32) -> Result
         }
     };
     let stream = match sample_format {
-        cpal::SampleFormat::F32 => build_stream::<f32>(dev, config, sink, on_error),
-        cpal::SampleFormat::I16 => build_stream::<i16>(dev, config, sink, on_error),
-        cpal::SampleFormat::I32 => build_stream::<i32>(dev, config, sink, on_error),
-        cpal::SampleFormat::I8 => build_stream::<i8>(dev, config, sink, on_error),
-        cpal::SampleFormat::U8 => build_stream::<u8>(dev, config, sink, on_error),
+        cpal::SampleFormat::F32 => build_stream::<f32>(dev, config, sink, on_error, shared),
+        cpal::SampleFormat::I16 => build_stream::<i16>(dev, config, sink, on_error, shared),
+        cpal::SampleFormat::I32 => build_stream::<i32>(dev, config, sink, on_error, shared),
+        cpal::SampleFormat::I8 => build_stream::<i8>(dev, config, sink, on_error, shared),
+        cpal::SampleFormat::U8 => build_stream::<u8>(dev, config, sink, on_error, shared),
         other => Err(Error::Audio(format!(
             "{device_name}: unsupported sample format {other}"
         ))),
@@ -274,7 +335,8 @@ impl Capture {
             .description()
             .map(|d| d.name().to_string())
             .unwrap_or_else(|_| "unknown".into());
-        let built = build_for(&dev, &device_name, ring_seconds)?;
+        let shared = Arc::new(Shared::default());
+        let built = build_for(&dev, &device_name, ring_seconds, &shared)?;
         tracing::debug!(device = %device_name, "capture armed (stream built, not playing)");
         Ok(Self {
             _stream: built.stream,
@@ -287,6 +349,7 @@ impl Capture {
             dev,
             ring_seconds,
             reopens: 0,
+            shared,
         })
     }
 
@@ -300,10 +363,32 @@ impl Capture {
 
     /// Rebuild the stream at the device's new rate and resume. What the old
     /// chain still held goes into `out` first, so nothing captured before
-    /// the switch is lost; the switch itself costs a short gap.
+    /// the switch is lost. The time the switch itself took (about 2.8 s for
+    /// a Bluetooth headset moving to its call profile) is owed as zeros at
+    /// the new rate, before the new stream's first audio: the old stream's
+    /// clock leaves where it expected its next cycle in [`Shared`], and the
+    /// new stream's first believable stamp owes the time from there, at
+    /// most [`MAX_GAP_SECONDS`] ([`CycleClock::resumed`]). Counted in
+    /// [`Capture::skipped`]. A stamp that cannot be true is passed over and
+    /// the gap measured from the next that can, so the cycles before it are
+    /// owed again, about 10 ms too much each. Only when the stream before
+    /// had its clock set: a second stamp believed, or, if it was itself a
+    /// rebuild, the first believable stamp, which owed its own gap. A first
+    /// stream rebuilt before that
+    /// (opening the microphone can itself switch a headset's profile) owes
+    /// nothing for the switch. **Only where the stamps are
+    /// used** ([`FILLS_SKIPPED_CYCLES`]): on Linux the gap is not filled, and the
+    /// sample count runs behind by the switch, as it does by a skipped
+    /// cycle there. Overruns within a stream are filled everywhere; see
+    /// [`chain_for`].
     fn reopen(&mut self, out: &mut Vec<f32>, rate: u32) -> Result<()> {
         let _ = self.chain.finish_into(out);
-        let built = build_for(&self.dev, &self.device_name, self.ring_seconds)?;
+        let built = build_for(
+            &self.dev,
+            &self.device_name,
+            self.ring_seconds,
+            &self.shared,
+        )?;
         tracing::warn!(
             device = %self.device_name,
             from = self.input_rate,
@@ -418,9 +503,21 @@ impl Capture {
     }
 
     /// Samples lost because the pipeline thread fell behind. Non-zero means a
-    /// dropout the user probably heard as a missing word.
+    /// dropout the user probably heard as a missing word. They came out of
+    /// [`Capture::poll_into`] as zeros of the same length, so the count of
+    /// samples kept pace; this says how many of those zeros there were.
     pub fn overruns(&self) -> u64 {
         self.chain.overruns()
+    }
+
+    /// Frames the device skipped, by its own timestamps, since the capture
+    /// opened, rebuilds included, and the time each rebuild took
+    /// ([`Capture::reopen`]). They came out of [`Capture::poll_into`] as
+    /// zeros of the same length. Frames at the rate of the stream that owed
+    /// them, where [`Capture::overruns`] counts samples. Always 0 where the
+    /// timestamps are not used (Linux).
+    pub fn skipped(&self) -> u64 {
+        self.shared.skipped.load(Ordering::Relaxed)
     }
 }
 
@@ -443,32 +540,365 @@ fn chunk_step(channels: u16) -> usize {
     CONVERT / frame * frame
 }
 
+/// The longest skipped stretch owed as silence, in seconds: one number with
+/// the system-audio tap, so a long jump in either voice's stamps is owed
+/// the same, and no more. It bounds the stamp arithmetic only: whether a
+/// sleep moves the microphone's stamp at all is not established (on macOS
+/// it is host time, which may stand still while the Mac sleeps).
+use crate::system_audio::MAX_GAP_SECONDS;
+
+/// The most of a skipped stretch the callback writes as zeros itself, in
+/// seconds: all of it, up to the cap. Zeros written in place come out before
+/// the audio after the skip; zeros left for the reader
+/// ([`CaptureSink::skip_frames`]) would come out after it, a second or more
+/// out of place. The copy is bounded by the cap: ten seconds at 48 kHz
+/// stereo is under 4 MB of zeros, about a millisecond's memset, and only on
+/// a skip of that length. The ring is never smaller than
+/// [`MIN_RING_SECONDS`], so an empty ring always has room. Into a ring
+/// already nearly full the zeros are cut short to what fits and the rest is
+/// counted, so the reader's total is still exact, though those zeros then
+/// land up to one poll late.
+const IN_BAND_GAP_SECONDS: u32 = MAX_GAP_SECONDS;
+
+/// The smallest microphone ring, in seconds: the most of a skip written in
+/// place ([`IN_BAND_GAP_SECONDS`]) and two seconds of margin for the speech
+/// after it while the reader catches up. A caller asking for less gets
+/// this: the permission probe's one second becomes twelve, about 4.6 MB at
+/// 48 kHz stereo, for the moment it is open. Dictation and meetings ask for
+/// thirty.
+const MIN_RING_SECONDS: f32 = (IN_BAND_GAP_SECONDS + 2) as f32;
+
+/// Whether the callback reads cpal's capture timestamps to find cycles the
+/// device skipped, on this platform. What cpal 0.18 puts in
+/// `InputCallbackInfo::timestamp().capture`:
+///
+/// - **macOS (Core Audio):** the input cycle's `mHostTime` less a fixed
+///   latency. The HAL stamps every cycle on its own timeline, so a skipped
+///   cycle shows as a jump. Used.
+/// - **Windows (WASAPI):** the QPC time `GetBuffer` reports for the first
+///   frame of the packet, which is the engine's record of when it was
+///   captured, so a packet the engine dropped shows as a jump. Used. cpal
+///   does not pass on WASAPI's timestamp-error flag, which is why
+///   [`CycleClock`] refuses stamps that cannot be true.
+///   **Known limit:** a driver that stamps packets when they are read
+///   rather than when they were captured makes a late read look like a
+///   skip, and zeros are owed for audio that was in fact delivered. cpal
+///   does report WASAPI's data-discontinuity flag, as a stream error; that
+///   flag, not the stamps, is the sound basis for this on Windows, and the
+///   stamps are used until it is.
+/// - **Linux (ALSA):** depends on the device, chosen inside cpal where this
+///   code cannot see it: a DMA interrupt time, a link timestamp, or, through
+///   the PulseAudio and PipeWire plugins most desktops use, the time the
+///   callback woke less the reported delay, which carries the scheduler's
+///   jitter. Not used: a skipped cycle there costs its audio, as before,
+///   and the sample count runs behind the wall clock by it, and so does the
+///   time a rate-change rebuild takes ([`Capture::reopen`]). Linux has no
+///   system-audio source for a meeting, so no second voice is misplaced.
+const FILLS_SKIPPED_CYCLES: bool = cfg!(any(target_os = "macos", windows));
+
+/// Where the device's capture timestamps say the next cycle should start,
+/// so that a cycle the device skipped is owed as zeros.
+///
+/// Each cycle is checked against the one before it, not against the start,
+/// so the device's clock drifting from the host's never adds up to a gap.
+/// A stamp is believed only when it could be true; anything else costs
+/// nothing and leaves the clock running on the frames delivered:
+///
+/// - A cycle with no frames is ignored: it owes nothing, moves nothing and
+///   is not the cycle before for the one after it.
+/// - The first two stamps only set the clock. A stream's first stamp is the
+///   one a driver is likeliest to get wrong.
+/// - Except, after a rebuild ([`CycleClock::resumed`]), the first
+///   believable stamp owes the time since the last set stream's next cycle
+///   was due ([`Shared::next_cycle`]), once, to the nearest frame rather
+///   than in cycles, at most [`MAX_GAP_SECONDS`]. Believable here means no
+///   later than its own callback and no earlier than the old stream's
+///   audio ended. Between those two, a wrong stamp can owe at most the time
+///   from capture to callback too much, a few milliseconds; waiting for a
+///   second stamp to vouch for it would put the zeros after the new
+///   stream's first cycle instead of before it. A stamp outside them is
+///   passed over and the gap waits for the next, so the cycles passed over
+///   are owed again, about 10 ms too much each. The clock then starts
+///   afresh at the believable stamp: the stamp after it only sets the
+///   clock.
+/// - The jitter allowance is a quarter of a cycle, and at least 1 ms, the
+///   cycle being the shorter of this one and the one before.
+/// - Within the allowance of where it was expected, early or late, a stamp
+///   is trusted: the clock moves to it.
+/// - Later by more, but by less than one cycle less the allowance, is a
+///   stamp that wandered: owed nothing, and not trusted, so the clock runs
+///   on by the frames delivered. A skip that follows it is still measured
+///   from where the clock says the cycle was due.
+/// - Later by more still is a skip: owed in whole cycles of the cycle
+///   before, the lateness rounded to the nearest, at most
+///   [`MAX_GAP_SECONDS`], and the clock moves to the new stamp. A device
+///   skips whole cycles; owing the stamp's exact lateness would move the
+///   microphone's samples by its wander, for good.
+/// - A capture time after its own callback's time cannot be true.
+/// - Earlier than expected by more than the allowance cannot be true on a
+///   monotonic clock, once. Two such stamps in a row that agree with each
+///   other are a timeline that really moved, and the clock follows them.
+#[derive(Debug, Clone)]
+struct CycleClock {
+    rate: u64,
+    max_gap: u64,
+    /// The nanosecond the next cycle should start at, once a stamp was seen.
+    next: Option<u128>,
+    /// Where the next cycle would start if the last early stamp was true.
+    early: Option<u128>,
+    /// Whether the second stamp has been seen, after which gaps are owed.
+    settled: bool,
+    /// Frames in the last cycle seen: the unit a skip is owed in.
+    cycle: u64,
+    /// Where the stream before a rebuild expected its next cycle, until
+    /// this clock's first believable stamp owes the gap from there.
+    resumed: Option<u128>,
+    /// Whether a rebuilt stream's first believable stamp passed the checks
+    /// in [`CycleClock::rebuild_gap`], which sets the clock for handing on
+    /// as a second stamp would.
+    anchored: bool,
+}
+
+impl CycleClock {
+    fn new(rate: u32) -> Self {
+        let rate = u64::from(rate.max(1));
+        Self {
+            rate,
+            max_gap: rate * u64::from(MAX_GAP_SECONDS),
+            next: None,
+            early: None,
+            settled: false,
+            cycle: 0,
+            resumed: None,
+            anchored: false,
+        }
+    }
+
+    /// A clock for a stream rebuilt in place of one that expected its next
+    /// cycle at `next` nanoseconds on the same device's timeline. Nanoseconds
+    /// carry across a rate change as they are; the gap is turned into frames
+    /// at this clock's rate.
+    fn resumed(rate: u32, next: u64) -> Self {
+        Self {
+            resumed: Some(u128::from(next)),
+            ..Self::new(rate)
+        }
+    }
+
+    fn nanos(&self, frames: u64) -> u128 {
+        u128::from(frames) * 1_000_000_000 / u128::from(self.rate)
+    }
+
+    /// The zero frames owed before a cycle of `frames` frames whose first
+    /// frame was captured at `capture`, delivered at `callback`.
+    fn advance(
+        &mut self,
+        capture: cpal::StreamInstant,
+        callback: cpal::StreamInstant,
+        frames: usize,
+    ) -> usize {
+        if frames == 0 {
+            return 0;
+        }
+        let at = capture.as_nanos();
+        let frames = frames as u64;
+        let length = self.nanos(frames);
+        if let Some(owed) = self.rebuild_gap(at, callback.as_nanos()) {
+            // The first good stamp after a rebuild starts the clock afresh,
+            // as a stream's first stamp does: the one after it only sets it.
+            self.cycle = frames;
+            self.next = Some(at + length);
+            self.early = None;
+            self.settled = false;
+            return owed;
+        }
+        let previous = std::mem::replace(&mut self.cycle, frames);
+        let Some(next) = self.next else {
+            self.next = Some(at + length);
+            return 0;
+        };
+        // A quarter of a cycle, and at least 1 ms, in either direction.
+        let unit = self.nanos(previous.min(frames));
+        let jitter = self.nanos((previous.min(frames) / 4).max(self.rate / 1_000));
+        let believable = at <= callback.as_nanos();
+        if !believable || at + jitter < next {
+            // Followed only if the last early stamp foresaw this one.
+            let agrees = believable
+                && self
+                    .early
+                    .is_some_and(|foreseen| foreseen.abs_diff(at) <= jitter);
+            self.early = believable.then_some(at + length);
+            self.next = Some(if agrees { at + length } else { next + length });
+            return 0;
+        }
+        self.early = None;
+        let late = at.saturating_sub(next);
+        if !self.settled || late <= jitter {
+            self.settled = true;
+            self.next = Some(at + length);
+            return 0;
+        }
+        if late + jitter < unit {
+            // Wandered, not skipped: owe nothing, trust nothing.
+            self.next = Some(next + length);
+            return 0;
+        }
+        self.next = Some(at + length);
+        // Counted in the length it is paid in, so a shorter cycle after the
+        // skip does not count the same time twice.
+        let skipped = self.nanos(previous);
+        if skipped == 0 {
+            return 0;
+        }
+        let cycles = (late + skipped / 2) / skipped;
+        let owed = u128::from(previous) * cycles;
+        owed.min(u128::from(self.max_gap)) as usize
+    }
+
+    /// The zero frames owed before a rebuilt stream's first good cycle,
+    /// captured at `at` and delivered at `callback`: the time since the
+    /// stream before expected its next cycle, at this stream's rate, to the
+    /// nearest frame and at most [`MAX_GAP_SECONDS`]. Owed once, by the first
+    /// stamp that could be true. A stamp after its own callback, or before
+    /// the old stream's audio ended, cannot be: `None`, and the gap waits
+    /// for the next stamp. The rejected cycles' audio is then owed again,
+    /// about 10 ms too much for each, which puts the microphone that much
+    /// ahead. `None` too when there is no gap to owe.
+    fn rebuild_gap(&mut self, at: u128, callback: u128) -> Option<usize> {
+        let ended = self.resumed?;
+        if at > callback || at < ended {
+            return None;
+        }
+        self.resumed = None;
+        self.anchored = true;
+        let frames = ((at - ended) * u128::from(self.rate) + 500_000_000) / 1_000_000_000;
+        Some(frames.min(u128::from(self.max_gap)) as usize)
+    }
+
+    /// [`CycleClock::next`] as [`Shared::next_cycle`] holds it, once the
+    /// clock is set: a stamp after the first was believed (no later than
+    /// its callback and not earlier than expected; how late it was does
+    /// not matter), or a rebuilt stream's first believable stamp owed the
+    /// gap. Before that, and always while a rebuilt stream has had no
+    /// believable stamp, `None`: a stream's first stamp may be wrong (cpal
+    /// passes a zero host time on macOS, and a stamp WASAPI flagged as
+    /// wrong on Windows, straight through), and owing from it could owe the
+    /// whole cap. A rebuilt stream's believable stamp is different: it was
+    /// bounded below by where the stream before ended, so it cannot run the
+    /// gap back, and if it is not trusted to hand on, the stream after owes
+    /// its gap a second time. The cost of `None` while no stamp was
+    /// believable: the stream after owes again all the audio this one
+    /// delivered, however many cycles, at most [`MAX_GAP_SECONDS`].
+    fn settled_next(&self) -> Option<u64> {
+        let set = self.settled || self.anchored;
+        let next = self.next.filter(|_| set && self.resumed.is_none())?;
+        Some(u64::try_from(next).unwrap_or(NO_CYCLE - 1))
+    }
+}
+
+/// The whole of the audio callback, apart from cpal so it is tested without
+/// a device: zeros for any cycles the device skipped, then the cycle,
+/// converted to f32 through a fixed stack buffer and copied into the ring.
+/// No allocation, no locking, no logging, no downmixing, no inference.
+struct Callback {
+    sink: CaptureSink,
+    channels: usize,
+    step: usize,
+    /// `None` where the platform's timestamps are not used; see
+    /// [`FILLS_SKIPPED_CYCLES`].
+    clock: Option<CycleClock>,
+    /// The most zero frames written in place for one skip. The clock never
+    /// owes more than this (both are [`MAX_GAP_SECONDS`]), so it bounds the
+    /// copy twice; the tests pin the clock's cap.
+    in_band: usize,
+    /// The count of frames owed, one relaxed atomic add per skip, and where
+    /// the clock expects the next cycle, one relaxed store per cycle.
+    shared: Arc<Shared>,
+}
+
+impl Callback {
+    fn new(
+        sink: CaptureSink,
+        channels: u16,
+        rate: u32,
+        fills_skipped_cycles: bool,
+        shared: Arc<Shared>,
+    ) -> Self {
+        Self {
+            sink,
+            channels: usize::from(channels.max(1)),
+            step: chunk_step(channels),
+            clock: fills_skipped_cycles.then(|| {
+                // Read once, here, on the thread building the stream, after
+                // the old chain was finished. The old stream is still alive
+                // until the new one replaces it, but anything it delivers
+                // from now on is lost with its chain, so the gap is owed
+                // from about this point. What it delivered between the
+                // finish and this read is lost too and not owed: the few
+                // cycles, if any, of that short window.
+                match shared.next_cycle.load(Ordering::Relaxed) {
+                    NO_CYCLE => CycleClock::new(rate),
+                    next => CycleClock::resumed(rate, next),
+                }
+            }),
+            in_band: rate as usize * IN_BAND_GAP_SECONDS as usize,
+            shared,
+        }
+    }
+
+    fn cycle<T>(&mut self, data: &[T], info: &cpal::InputCallbackInfo)
+    where
+        T: cpal::SizedSample,
+        f32: cpal::FromSample<T>,
+    {
+        if let Some(clock) = self.clock.as_mut() {
+            let stamp = info.timestamp();
+            let owed = clock.advance(stamp.capture, stamp.callback, data.len() / self.channels);
+            if owed > 0 {
+                self.shared
+                    .skipped
+                    .fetch_add(owed as u64, Ordering::Relaxed);
+                self.sink.skip_frames(owed, self.in_band);
+            }
+            // A clock not yet set leaves the last set stream's value in
+            // place, so a stream rebuilt again before its clock is set hands
+            // on where the stream before it ended.
+            if let Some(next) = clock.settled_next() {
+                self.shared.next_cycle.store(next, Ordering::Relaxed);
+            }
+        }
+        let mut buf = [0.0f32; CONVERT];
+        for chunk in data.chunks(self.step) {
+            for (dst, src) in buf.iter_mut().zip(chunk) {
+                *dst = src.to_sample::<f32>();
+            }
+            self.sink.write(&buf[..chunk.len()]);
+        }
+    }
+}
+
 fn build_stream<T>(
     device: &cpal::Device,
     config: cpal::StreamConfig,
-    mut sink: CaptureSink,
+    sink: CaptureSink,
     on_error: impl FnMut(cpal::Error) + Send + 'static,
+    shared: &Arc<Shared>,
 ) -> Result<cpal::Stream>
 where
     T: cpal::SizedSample,
     f32: cpal::FromSample<T>,
 {
-    // The whole of the audio callback. It converts to f32 through a fixed
-    // stack buffer and copies into the ring: no allocation, no locking, no
-    // downmixing, no inference.
-    let step = chunk_step(config.channels);
+    let mut callback = Callback::new(
+        sink,
+        config.channels,
+        config.sample_rate,
+        FILLS_SKIPPED_CYCLES,
+        Arc::clone(shared),
+    );
     device
         .build_input_stream(
             config,
-            move |data: &[T], _: &cpal::InputCallbackInfo| {
-                let mut buf = [0.0f32; CONVERT];
-                for chunk in data.chunks(step) {
-                    for (dst, src) in buf.iter_mut().zip(chunk) {
-                        *dst = src.to_sample::<f32>();
-                    }
-                    sink.write(&buf[..chunk.len()]);
-                }
-            },
+            move |data: &[T], info: &cpal::InputCallbackInfo| callback.cycle(data, info),
             on_error,
             None,
         )
@@ -503,6 +933,609 @@ pub fn input_device_names() -> Result<Vec<String>> {
 mod tests {
     use super::*;
     use macalla_core::audio::SAMPLE_RATE;
+
+    #[test]
+    fn samples_the_ring_dropped_come_out_as_zeros_of_the_same_length() {
+        // The smallest ring at 16 kHz mono, fed half a second more than it
+        // holds while the reader is away: the half second it could not hold
+        // comes out as half a second of zeros, so the microphone keeps its
+        // clock.
+        let (mut sink, mut chain) = chain_for(SAMPLE_RATE, 1, 1.0).expect("chain");
+        let held = (MIN_RING_SECONDS * SAMPLE_RATE as f32) as usize;
+        assert_eq!(sink.write(&vec![0.5; held + 8_000]), 8_000);
+        let mut out = Vec::new();
+        chain.poll_into(&mut out).expect("poll");
+        assert_eq!(out.len(), held + 8_000, "the clock held");
+        assert!(out[..held].iter().all(|&s| s == 0.5));
+        assert!(out[held..].iter().all(|&s| s == 0.0));
+        assert_eq!(chain.overruns(), 8_000, "and the loss is still reported");
+    }
+
+    /// A stamp `ms` milliseconds in, as cpal hands the callback.
+    fn at(ms: f64) -> cpal::StreamInstant {
+        cpal::StreamInstant::from_nanos((ms * 1e6).round() as u64)
+    }
+
+    /// The clock's verdict on a cycle of 480 frames at 48 kHz (10 ms)
+    /// captured at `capture_ms` and delivered 2 ms later.
+    fn owed(clock: &mut CycleClock, capture_ms: f64) -> usize {
+        clock.advance(at(capture_ms), at(capture_ms + 2.0), 480)
+    }
+
+    #[test]
+    fn steady_cycles_owe_nothing_and_jitter_is_not_a_skip() {
+        let mut clock = CycleClock::new(48_000);
+        for ms in [0.0, 10.0, 20.0, 30.4, 39.7, 50.0, 60.0] {
+            assert_eq!(owed(&mut clock, ms), 0, "at {ms} ms");
+        }
+    }
+
+    #[test]
+    fn a_skipped_cycle_is_owed_its_frames() {
+        let mut clock = CycleClock::new(48_000);
+        for ms in [0.0, 10.0, 20.0] {
+            assert_eq!(owed(&mut clock, ms), 0);
+        }
+        assert_eq!(owed(&mut clock, 40.0), 480, "one cycle skipped");
+        assert_eq!(owed(&mut clock, 50.0), 0, "and the clock moved with it");
+        assert_eq!(owed(&mut clock, 90.0), 1_440, "three skipped");
+    }
+
+    #[test]
+    fn a_stamp_a_minute_late_is_owed_no_more_than_the_cap() {
+        // The arithmetic only. Whether a real sleep moves the stamp at all
+        // depends on the clock under it (on macOS, host time, which may
+        // stand still while the Mac sleeps), and that is not tested here.
+        let mut clock = CycleClock::new(48_000);
+        owed(&mut clock, 0.0);
+        owed(&mut clock, 10.0);
+        assert_eq!(
+            owed(&mut clock, 60_000.0),
+            MAX_GAP_SECONDS as usize * 48_000,
+            "a stamp a minute late owes ten seconds"
+        );
+    }
+
+    #[test]
+    fn one_late_stamp_short_of_a_whole_cycle_is_jitter_and_owes_nothing() {
+        // 10 ms cycles stamped 0, 10, 20, 35, 40: the stamp at 35 is half a
+        // cycle late and the next is back on time, so no cycle was skipped
+        // and nothing is owed, then or after.
+        let mut clock = CycleClock::new(48_000);
+        for ms in [0.0, 10.0, 20.0, 35.0, 40.0, 50.0, 60.0] {
+            assert_eq!(owed(&mut clock, ms), 0, "at {ms} ms");
+        }
+        // And a whole cycle skipped after it is still owed.
+        assert_eq!(owed(&mut clock, 80.0), 480);
+    }
+
+    #[test]
+    fn a_late_stamp_does_not_move_the_clock_so_the_skip_after_it_is_owed() {
+        // The stamp at 35 is half a cycle late: not a skip, and not close
+        // enough to trust either, so the clock runs on by the frames to 40.
+        // The cycle due at 40 never comes; the one at 50 is a skip.
+        let mut clock = CycleClock::new(48_000);
+        for ms in [0.0, 10.0, 20.0, 35.0] {
+            assert_eq!(owed(&mut clock, ms), 0, "at {ms} ms");
+        }
+        assert_eq!(owed(&mut clock, 50.0), 480);
+    }
+
+    #[test]
+    fn a_skip_stamped_a_little_early_is_still_owed() {
+        let mut clock = CycleClock::new(48_000);
+        for ms in [0.0, 10.0, 20.0] {
+            owed(&mut clock, ms);
+        }
+        assert_eq!(owed(&mut clock, 39.0), 480, "a cycle skipped, 1 ms early");
+    }
+
+    #[test]
+    fn a_stamp_eight_tenths_of_a_cycle_late_is_a_skip() {
+        // Past one cycle less the quarter-cycle allowance, so owed, and owed
+        // as the whole cycle it most likely was.
+        let mut clock = CycleClock::new(48_000);
+        for ms in [0.0, 10.0, 20.0] {
+            owed(&mut clock, ms);
+        }
+        assert_eq!(owed(&mut clock, 38.0), 480);
+    }
+
+    #[test]
+    fn a_slightly_early_stamp_is_trusted_and_the_next_is_measured_from_it() {
+        // 28 is 2 ms early, inside the 2.5 ms allowance, so the clock moves
+        // to it and expects 38. A stamp at 45.6 is then 7.6 ms late, past
+        // the 7.5 ms threshold. Measured from the old 40 it would be 5.6 ms
+        // and owe nothing.
+        let mut clock = CycleClock::new(48_000);
+        for ms in [0.0, 10.0, 20.0, 28.0] {
+            assert_eq!(owed(&mut clock, ms), 0, "at {ms} ms");
+        }
+        assert_eq!(owed(&mut clock, 45.6), 480);
+    }
+
+    #[test]
+    fn a_skip_is_owed_in_whole_cycles() {
+        // 11.3 ms late is one cycle and a stamp's wander, not 542 frames.
+        let mut clock = CycleClock::new(48_000);
+        for ms in [0.0, 10.0, 20.0] {
+            owed(&mut clock, ms);
+        }
+        assert_eq!(owed(&mut clock, 41.3), 480);
+        assert_eq!(owed(&mut clock, 51.3), 0, "and the clock followed it");
+        assert_eq!(owed(&mut clock, 86.0), 960, "24.7 ms late is two cycles");
+    }
+
+    #[test]
+    fn cycles_of_512_at_44_1_khz_owe_exactly_the_skipped_cycle() {
+        // 512 frames at 44.1 kHz is 11.609... ms, which no stamp holds
+        // exactly. Rounding must neither add up to a phantom skip over
+        // many cycles nor cost the real one a frame.
+        let mut clock = CycleClock::new(44_100);
+        let stamp = |n: u64| cpal::StreamInstant::from_nanos(n * 512 * 1_000_000_000 / 44_100);
+        let mut owed_total = 0;
+        for n in (0..2_000u64).filter(|&n| n != 1_000) {
+            let owed = clock.advance(stamp(n), stamp(n + 1), 512);
+            if n == 1_001 {
+                assert_eq!(owed, 512, "the skipped cycle");
+            }
+            owed_total += owed;
+        }
+        assert_eq!(owed_total, 512, "and nothing else");
+    }
+
+    #[test]
+    fn an_empty_cycle_owes_nothing_and_leaves_the_clock_alone() {
+        let mut clock = CycleClock::new(48_000);
+        for ms in [0.0, 10.0, 20.0] {
+            assert_eq!(owed(&mut clock, ms), 0);
+        }
+        assert_eq!(clock.advance(at(30.0), at(32.0), 0), 0);
+        // The clock still expects a cycle at 30 ms. The empty one brought no
+        // frames, so both 30-40 ms and 40-50 ms are missing: two cycles.
+        assert_eq!(owed(&mut clock, 50.0), 960);
+    }
+
+    #[test]
+    fn a_skip_before_a_shorter_cycle_is_counted_in_the_previous_cycles_length() {
+        // The 10 ms cycle due at 30 never comes, and the one at 40 holds only
+        // 240 frames: one cycle of 480 is missing, not two.
+        let mut clock = CycleClock::new(48_000);
+        for ms in [0.0, 10.0, 20.0] {
+            assert_eq!(owed(&mut clock, ms), 0);
+        }
+        assert_eq!(clock.advance(at(40.0), at(42.0), 240), 480);
+    }
+
+    #[test]
+    fn what_was_owed_is_counted_for_the_log() {
+        let (_, skipped) = through_callback_counting(&[0.0, 10.0, 20.0, 40.0, 70.0], true, 1.0);
+        assert_eq!(skipped, 480 + 960, "frames owed, one cycle then two");
+        let (_, none) = through_callback_counting(&[0.0, 10.0, 20.0, 40.0], false, 1.0);
+        assert_eq!(none, 0, "nothing is counted where stamps are not used");
+    }
+
+    #[test]
+    fn a_skip_into_a_nearly_full_ring_is_cut_short_and_the_rest_put_back() {
+        // A one-second ring at 48 kHz stereo holds 0.9 s the reader has not
+        // drained when 0.5 s is skipped: only 0.1 s of zeros fits in place,
+        // the other 0.4 s is counted, and the reader's total is exact.
+        let (sink, source) = capture_ring(48_000 * 2, 2);
+        let mut chain = CaptureChain::new(source, 2, SAMPLE_RATE)
+            .expect("chain")
+            .filling_overruns();
+        let shared = Arc::new(Shared::default());
+        let mut callback = Callback::new(sink, 2, 48_000, true, Arc::clone(&shared));
+        // 90 cycles of 10 ms, unread.
+        for n in 0..90 {
+            callback.cycle(&vec![1.0f32; 480 * 2], &info(n as f64 * 10.0));
+        }
+        // The next cycle is stamped 500 ms late: 24,000 frames owed.
+        callback.cycle(&vec![2.0f32; 480 * 2], &info(1_400.0));
+        assert_eq!(chain.gaps(), 19_200 * 2, "0.4 s counted, in samples");
+        let mut out = Vec::new();
+        chain.poll_into(&mut out).expect("poll");
+        assert_eq!(chain.overruns(), 480 * 2, "the late cycle found no room");
+        assert_eq!(shared.skipped.load(Ordering::Relaxed), 24_000);
+        assert_eq!(
+            out.len(),
+            90 * 480 + 24_000 + 480,
+            "every frame accounted for: audio, zeros, and the dropped cycle"
+        );
+        assert!(out[..90 * 480].iter().all(|&s| s == 1.0));
+        assert!(out[90 * 480..].iter().all(|&s| s == 0.0));
+    }
+
+    #[test]
+    fn a_ring_asked_for_less_still_holds_the_in_band_fill_and_a_margin() {
+        let (mut sink, _chain) = chain_for(SAMPLE_RATE, 1, 1.0).expect("chain");
+        let held = (MIN_RING_SECONDS * SAMPLE_RATE as f32) as usize;
+        assert_eq!(sink.write(&vec![0.5; held]), 0, "room for all of it");
+        assert!(MIN_RING_SECONDS > IN_BAND_GAP_SECONDS as f32);
+    }
+
+    #[test]
+    fn the_first_two_stamps_only_set_the_clock() {
+        let mut clock = CycleClock::new(48_000);
+        assert_eq!(owed(&mut clock, 0.0), 0);
+        assert_eq!(
+            owed(&mut clock, 5_000.0),
+            0,
+            "a bad first stamp owes nothing"
+        );
+        assert_eq!(owed(&mut clock, 5_010.0), 0);
+        assert_eq!(owed(&mut clock, 5_030.0), 480, "settled from here");
+    }
+
+    #[test]
+    fn a_capture_after_its_own_callback_cannot_be_true() {
+        let mut clock = CycleClock::new(48_000);
+        owed(&mut clock, 0.0);
+        owed(&mut clock, 10.0);
+        assert_eq!(clock.advance(at(5_000.0), at(22.0), 480), 0);
+        assert_eq!(owed(&mut clock, 30.0), 0, "the clock ran on the frames");
+    }
+
+    #[test]
+    fn one_early_stamp_is_ignored_and_two_that_agree_move_the_clock() {
+        let mut clock = CycleClock::new(48_000);
+        owed(&mut clock, 1_000.0);
+        owed(&mut clock, 1_010.0);
+        // One stamp from nowhere, in the past: ignored.
+        assert_eq!(owed(&mut clock, 3.0), 0);
+        assert_eq!(owed(&mut clock, 1_030.0), 0, "the old timeline held");
+        // Two in a row that agree: the timeline moved, and is followed.
+        assert_eq!(owed(&mut clock, 100.0), 0);
+        assert_eq!(owed(&mut clock, 110.0), 0);
+        assert_eq!(owed(&mut clock, 120.0), 0);
+        assert_eq!(owed(&mut clock, 140.0), 480, "gaps are found on it");
+    }
+
+    fn info(capture_ms: f64) -> cpal::InputCallbackInfo {
+        cpal::InputCallbackInfo::new(cpal::InputStreamTimestamp {
+            callback: at(capture_ms + 2.0),
+            capture: at(capture_ms),
+        })
+    }
+
+    /// Stereo cycles of 480 frames at 48 kHz, each frame carrying its
+    /// cycle's number, through the callback and the chain's reader. The
+    /// chain is told 16 kHz, so it downmixes and passes the rest through.
+    fn through_callback(stamps_ms: &[f64], fills: bool, ring_seconds: f32) -> Vec<f32> {
+        through_callback_counting(stamps_ms, fills, ring_seconds).0
+    }
+
+    /// [`through_callback`], with what the callback counted as skipped.
+    fn through_callback_counting(
+        stamps_ms: &[f64],
+        fills: bool,
+        ring_seconds: f32,
+    ) -> (Vec<f32>, u64) {
+        let (sink, source) = capture_ring((ring_seconds * 48_000.0) as usize * 2, 2);
+        let mut chain = CaptureChain::new(source, 2, SAMPLE_RATE)
+            .expect("chain")
+            .filling_overruns();
+        let shared = Arc::new(Shared::default());
+        let mut callback = Callback::new(sink, 2, 48_000, fills, Arc::clone(&shared));
+        let mut out = Vec::new();
+        for (n, &ms) in stamps_ms.iter().enumerate() {
+            let cycle = vec![(n + 1) as f32; 480 * 2];
+            callback.cycle(&cycle, &info(ms));
+            chain.poll_into(&mut out).expect("poll");
+        }
+        let skipped = shared.skipped.load(Ordering::Relaxed);
+        (out, skipped)
+    }
+
+    #[test]
+    fn a_skipped_cycle_reaches_the_reader_as_zeros_of_its_length() {
+        let out = through_callback(&[0.0, 10.0, 20.0, 40.0], true, 1.0);
+        // 480 mono samples a cycle, the chain passing them straight
+        // through, and one cycle of zeros between the third and fourth.
+        assert_eq!(out.len(), 5 * 480);
+        assert!(out[960..1_440].iter().all(|&s| s == 3.0));
+        assert!(out[1_440..1_920].iter().all(|&s| s == 0.0), "the skip");
+        assert!(out[1_920..].iter().all(|&s| s == 4.0));
+    }
+
+    #[test]
+    fn a_skip_of_seconds_comes_out_before_the_audio_after_it() {
+        // Three seconds skipped, in a ring of five: all of it is written in
+        // place, so every zero comes out before the first sample of the
+        // cycle after the skip. Zeros counted for the reader instead would
+        // land after that audio.
+        let out = through_callback(&[0.0, 10.0, 20.0, 3_030.0], true, 5.0);
+        assert_eq!(out.len(), 4 * 480 + 3 * 48_000);
+        assert_eq!(out.iter().filter(|&&s| s == 0.0).count(), 3 * 48_000);
+        let first_after = out.iter().position(|&s| s == 4.0).expect("the last cycle");
+        assert_eq!(first_after, 3 * 480 + 3 * 48_000, "every zero first");
+        assert!(out[..1_440].iter().all(|&s| s != 0.0));
+    }
+
+    #[test]
+    fn the_callback_writes_a_capped_skip_in_place_and_counts_none_of_it() {
+        // A stamp a minute late into an empty ring of the smallest size:
+        // the cap, ten seconds, is written by the callback itself, and the
+        // reader is owed nothing.
+        let (sink, source) = capture_ring((MIN_RING_SECONDS * 48_000.0) as usize * 2, 2);
+        let mut chain = CaptureChain::new(source, 2, SAMPLE_RATE)
+            .expect("chain")
+            .filling_overruns();
+        let shared = Arc::new(Shared::default());
+        let mut callback = Callback::new(sink, 2, 48_000, true, Arc::clone(&shared));
+        for ms in [0.0, 10.0, 20.0, 60_000.0] {
+            callback.cycle(&[1.0f32; 480 * 2], &info(ms));
+        }
+        let cap = MAX_GAP_SECONDS as usize * 48_000;
+        assert_eq!(shared.skipped.load(Ordering::Relaxed), cap as u64);
+        assert_eq!(chain.gaps(), 0, "nothing left for the reader");
+        let mut out = Vec::new();
+        chain.poll_into(&mut out).expect("poll");
+        assert_eq!(out.len(), 4 * 480 + cap);
+        assert!(out[3 * 480..3 * 480 + cap].iter().all(|&s| s == 0.0));
+    }
+
+    #[test]
+    fn skipped_cycles_are_filled_exactly_where_the_stamps_are_trusted() {
+        // Written out per platform rather than as the `cfg!` it is defined
+        // by, so a change to either side shows here.
+        #[cfg(any(target_os = "macos", windows))]
+        let expected = true;
+        #[cfg(not(any(target_os = "macos", windows)))]
+        let expected = false;
+        assert_eq!(FILLS_SKIPPED_CYCLES, expected);
+    }
+
+    #[test]
+    fn where_the_timestamps_are_not_used_a_skip_costs_only_its_audio() {
+        let out = through_callback(&[0.0, 10.0, 20.0, 40.0], false, 1.0);
+        assert_eq!(out.len(), 4 * 480);
+        assert!(out.iter().all(|&s| s != 0.0));
+    }
+
+    /// Nanoseconds `ms` milliseconds in, as [`Shared::next_cycle`] holds them.
+    fn ns(ms: f64) -> u64 {
+        at(ms).as_nanos() as u64
+    }
+
+    /// The verdict on a cycle of 160 frames at 16 kHz (10 ms), the rate a
+    /// Bluetooth headset drops to, captured at `capture_ms` and delivered
+    /// 2 ms later.
+    fn owed_at_16k(clock: &mut CycleClock, capture_ms: f64) -> usize {
+        clock.advance(at(capture_ms), at(capture_ms + 2.0), 160)
+    }
+
+    #[test]
+    fn a_rebuilt_clock_owes_the_gap_since_the_last_stream_at_its_own_rate() {
+        // The old stream expected its next cycle at 30 ms; the new one's
+        // first is stamped 2.8 s after that, the time a headset took to
+        // rebuild. 2.8 s at the new 16 kHz is 44,800 frames.
+        let mut clock = CycleClock::resumed(16_000, ns(30.0));
+        assert_eq!(owed_at_16k(&mut clock, 2_830.0), 44_800);
+        assert_eq!(owed_at_16k(&mut clock, 2_840.0), 0, "owed once");
+        assert_eq!(owed_at_16k(&mut clock, 2_850.0), 0);
+    }
+
+    #[test]
+    fn a_rebuild_gap_is_owed_to_the_frame_not_in_whole_cycles() {
+        // 2.8034 s is not a whole number of anything's cycles.
+        let mut clock = CycleClock::resumed(16_000, ns(30.0));
+        assert_eq!(owed_at_16k(&mut clock, 2_833.4), 44_854);
+    }
+
+    #[test]
+    fn a_rebuild_gap_is_rounded_to_the_nearest_frame() {
+        // 2.807 s at 44.1 kHz is 123,788.7 frames: nearest is 123,789.
+        let mut clock = CycleClock::resumed(44_100, ns(30.0));
+        assert_eq!(clock.advance(at(2_837.0), at(2_839.0), 512), 123_789);
+    }
+
+    #[test]
+    fn a_rebuild_gap_over_the_cap_is_owed_only_the_cap() {
+        let mut clock = CycleClock::resumed(16_000, ns(30.0));
+        assert_eq!(
+            owed_at_16k(&mut clock, 60_030.0),
+            MAX_GAP_SECONDS as usize * 16_000
+        );
+    }
+
+    #[test]
+    fn an_unbelievable_first_stamp_after_a_rebuild_owes_nothing() {
+        // Captured after its own callback: cannot be true.
+        let mut clock = CycleClock::resumed(16_000, ns(30.0));
+        assert_eq!(clock.advance(at(2_830.0), at(2_000.0), 160), 0);
+        // Captured before the old stream's audio ended: cannot be true on
+        // one timeline either.
+        let mut clock = CycleClock::resumed(16_000, ns(30.0));
+        assert_eq!(owed_at_16k(&mut clock, 3.0), 0);
+    }
+
+    #[test]
+    fn a_rejected_stamp_after_a_rebuild_leaves_the_gap_to_the_first_good_one() {
+        // 3 ms is before the old stream ended: rejected, owes nothing. The
+        // gap is measured from the first good stamp, 2,840 ms: 2.81 s at
+        // 16 kHz. The rejected cycle's 10 ms of audio is owed again.
+        let mut clock = CycleClock::resumed(16_000, ns(30.0));
+        assert_eq!(owed_at_16k(&mut clock, 3.0), 0);
+        assert_eq!(owed_at_16k(&mut clock, 2_840.0), 44_960);
+        // The good stamp starts the clock afresh: the one after it only
+        // sets the clock, and skips are owed from the one after that.
+        assert_eq!(owed_at_16k(&mut clock, 4_000.0), 0, "only sets the clock");
+        assert_eq!(owed_at_16k(&mut clock, 4_010.0), 0);
+        assert_eq!(owed_at_16k(&mut clock, 4_030.0), 160, "settled from here");
+        // Two rejected stamps settle the clock on their own timeline; the
+        // good one still starts it afresh, so the one after only sets it.
+        let mut clock = CycleClock::resumed(16_000, ns(30.0));
+        assert_eq!(owed_at_16k(&mut clock, 3.0), 0);
+        assert_eq!(owed_at_16k(&mut clock, 13.0), 0);
+        assert_eq!(owed_at_16k(&mut clock, 2_840.0), 44_960);
+        assert_eq!(owed_at_16k(&mut clock, 4_000.0), 0, "only sets the clock");
+    }
+
+    #[test]
+    fn after_a_rebuild_the_second_stamp_still_only_sets_the_clock() {
+        // The first stamp settles the gap; the skip rules start afresh.
+        let mut clock = CycleClock::resumed(16_000, ns(30.0));
+        assert_eq!(owed_at_16k(&mut clock, 2_830.0), 44_800);
+        assert_eq!(owed_at_16k(&mut clock, 4_000.0), 0, "only sets the clock");
+        assert_eq!(owed_at_16k(&mut clock, 4_010.0), 0);
+        assert_eq!(owed_at_16k(&mut clock, 4_030.0), 160, "settled from here");
+    }
+
+    #[test]
+    fn an_empty_first_cycle_after_a_rebuild_leaves_the_gap_for_the_next() {
+        let mut clock = CycleClock::resumed(16_000, ns(30.0));
+        assert_eq!(clock.advance(at(2_820.0), at(2_822.0), 0), 0);
+        assert_eq!(owed_at_16k(&mut clock, 2_830.0), 44_800);
+    }
+
+    /// A stream at 48 kHz stereo stamped at `before_ms`, then one rebuilt in
+    /// its place at 16 kHz mono stamped at `after_ms`, sharing what a
+    /// capture shares, with each cycle of the second carrying 9.0. What the
+    /// second stream's reader sees, and the frames counted as skipped.
+    fn across_a_rebuild(before_ms: &[f64], after_ms: &[f64], fills: bool) -> (Vec<f32>, u64) {
+        let shared = Arc::new(Shared::default());
+        let (sink, _old) = capture_ring(48_000 * 2, 2);
+        let mut old = Callback::new(sink, 2, 48_000, fills, Arc::clone(&shared));
+        for &ms in before_ms {
+            old.cycle(&[1.0f32; 480 * 2], &info(ms));
+        }
+        drop(old);
+        let (sink, mut chain) = chain_for(SAMPLE_RATE, 1, 1.0).expect("chain");
+        let mut new = Callback::new(sink, 1, SAMPLE_RATE, fills, Arc::clone(&shared));
+        let mut out = Vec::new();
+        for &ms in after_ms {
+            new.cycle(&[9.0f32; 160], &info(ms));
+            chain.poll_into(&mut out).expect("poll");
+        }
+        let skipped = shared.skipped.load(Ordering::Relaxed);
+        (out, skipped)
+    }
+
+    #[test]
+    fn a_rebuild_reaches_the_reader_as_zeros_of_the_gap_before_the_new_audio() {
+        let (out, skipped) = across_a_rebuild(&[0.0, 10.0, 20.0], &[2_830.0, 2_840.0], true);
+        assert_eq!(out.len(), 44_800 + 2 * 160);
+        assert!(out[..44_800].iter().all(|&s| s == 0.0), "the gap first");
+        assert!(
+            out[44_800..].iter().all(|&s| s == 9.0),
+            "then the new audio"
+        );
+        assert_eq!(skipped, 44_800, "and the gap is counted as skipped");
+    }
+
+    #[test]
+    fn a_first_stream_owes_nothing_for_the_time_before_it() {
+        let (out, skipped) = across_a_rebuild(&[], &[2_830.0, 2_840.0], true);
+        assert_eq!(out.len(), 2 * 160);
+        assert_eq!(skipped, 0);
+    }
+
+    #[test]
+    fn a_stream_with_one_cycle_before_a_rebuild_owes_nothing() {
+        // Its only stamp is unconfirmed, and cpal passes a bad one straight
+        // through: a zero host time on macOS, a stamp WASAPI flagged as
+        // wrong on Windows. Owing from it could owe the whole cap.
+        let (out, skipped) = across_a_rebuild(&[0.0], &[2_830.0, 2_840.0], true);
+        assert_eq!(out.len(), 2 * 160);
+        assert_eq!(skipped, 0);
+    }
+
+    /// One stream of `frames`-frame cycles at `rate`, stamped at
+    /// `stamps_ms`, sharing `shared`: the frames it owed.
+    fn stream(
+        shared: &Arc<Shared>,
+        rate: u32,
+        channels: u16,
+        stamps_ms: &[f64],
+        frames: usize,
+    ) -> u64 {
+        let before = shared.skipped.load(Ordering::Relaxed);
+        let samples = (MIN_RING_SECONDS * rate as f32) as usize * usize::from(channels);
+        let (sink, _source) = capture_ring(samples, channels);
+        let mut callback = Callback::new(sink, channels, rate, true, Arc::clone(shared));
+        let cycle = vec![1.0f32; frames * usize::from(channels)];
+        for &ms in stamps_ms {
+            callback.cycle(&cycle, &info(ms));
+        }
+        shared.skipped.load(Ordering::Relaxed) - before
+    }
+
+    #[test]
+    fn a_stream_with_only_empty_cycles_leaves_the_gap_to_the_next() {
+        // 48 kHz, settled, expects its next cycle at 30 ms. Rebuilt at
+        // 16 kHz, which brings only empty cycles before it is rebuilt
+        // again at 48 kHz: the last stream owes all 5.8 s since 30 ms.
+        let shared = Arc::new(Shared::default());
+        assert_eq!(stream(&shared, 48_000, 2, &[0.0, 10.0, 20.0], 480), 0);
+        assert_eq!(stream(&shared, 16_000, 1, &[2_830.0, 2_840.0], 0), 0);
+        assert_eq!(stream(&shared, 48_000, 2, &[5_830.0], 480), 278_400);
+    }
+
+    #[test]
+    fn a_rebuilt_stream_whose_first_stamp_owed_the_gap_hands_on_its_own_end() {
+        // The stream between delivers one cycle, whose stamp owed the
+        // first switch, and is rebuilt before a second stamp sets its
+        // clock. That stamp was bounded below by where the first stream
+        // ended, so it is trusted to hand on: the third owes from 2,840 ms,
+        // where the middle stream's one cycle ended, not from 30 ms again,
+        // which would owe the first switch twice. (5,830 - 2,840) ms at
+        // 48 kHz is 143,520.
+        let shared = Arc::new(Shared::default());
+        assert_eq!(stream(&shared, 48_000, 2, &[0.0, 10.0, 20.0], 480), 0);
+        assert_eq!(stream(&shared, 16_000, 1, &[2_830.0], 160), 44_800);
+        assert_eq!(stream(&shared, 48_000, 2, &[5_830.0], 480), 143_520);
+    }
+
+    #[test]
+    fn an_unbelievable_first_stamp_after_a_rebuild_hands_on_nothing() {
+        // The middle stream's only stamp is earlier than the first stream's
+        // end, so it owes nothing and is not trusted to hand on: the third
+        // still owes from the last settled end, 30 ms.
+        let shared = Arc::new(Shared::default());
+        assert_eq!(stream(&shared, 48_000, 2, &[0.0, 10.0, 20.0], 480), 0);
+        assert_eq!(stream(&shared, 16_000, 1, &[3.0], 160), 0);
+        assert_eq!(stream(&shared, 48_000, 2, &[5_830.0], 480), 278_400);
+    }
+
+    #[test]
+    fn a_middle_stream_owes_its_switch_from_its_first_good_stamp() {
+        // The middle stream's first stamp is rejected, its second is good:
+        // it owes (2,840 - 30) ms at 16 kHz and hands on 2,850 ms, where
+        // its good cycle ended. The third owes its own switch from there:
+        // (5,850 - 2,850) ms at 48 kHz.
+        let shared = Arc::new(Shared::default());
+        assert_eq!(stream(&shared, 48_000, 2, &[0.0, 10.0, 20.0], 480), 0);
+        assert_eq!(stream(&shared, 16_000, 1, &[3.0, 2_840.0], 160), 44_960);
+        assert_eq!(stream(&shared, 48_000, 2, &[5_850.0], 480), 144_000);
+    }
+
+    #[test]
+    fn a_middle_stream_with_no_good_stamp_hands_on_nothing_however_many_it_has() {
+        // Two stamps, both before the first stream ended: none good, so
+        // the third still owes from the last end that was set, 30 ms.
+        let shared = Arc::new(Shared::default());
+        assert_eq!(stream(&shared, 48_000, 2, &[0.0, 10.0, 20.0], 480), 0);
+        assert_eq!(stream(&shared, 16_000, 1, &[3.0, 13.0], 160), 0);
+        assert_eq!(stream(&shared, 48_000, 2, &[5_830.0], 480), 278_400);
+    }
+
+    #[test]
+    fn after_two_rebuilds_the_gap_is_owed_from_the_settled_stream_between() {
+        let shared = Arc::new(Shared::default());
+        assert_eq!(stream(&shared, 48_000, 2, &[0.0, 10.0, 20.0], 480), 0);
+        assert_eq!(stream(&shared, 16_000, 1, &[2_830.0, 2_840.0], 160), 44_800);
+        // It expects 2,850 ms; the third stream starts 3 s after.
+        assert_eq!(stream(&shared, 48_000, 2, &[5_850.0], 480), 144_000);
+    }
+
+    #[test]
+    fn where_the_timestamps_are_not_used_a_rebuild_costs_its_gap() {
+        let (out, skipped) = across_a_rebuild(&[0.0, 10.0, 20.0], &[2_830.0, 2_840.0], false);
+        assert_eq!(out.len(), 2 * 160);
+        assert!(out.iter().all(|&s| s == 9.0));
+        assert_eq!(skipped, 0);
+    }
 
     #[test]
     fn the_callback_writes_whole_frames_at_a_time() {
@@ -716,11 +1749,12 @@ mod tests {
 
         // 2. Building the stream. If the cost is here, prewarming can move it.
         let (sink, _source) = capture_ring(48_000 * 4, config.channels);
+        let shared = Arc::new(Shared::default());
         let t = Instant::now();
         let stream = match sample_format {
-            cpal::SampleFormat::F32 => build_stream::<f32>(&dev, config, sink, |_| {}),
-            cpal::SampleFormat::I16 => build_stream::<i16>(&dev, config, sink, |_| {}),
-            cpal::SampleFormat::I32 => build_stream::<i32>(&dev, config, sink, |_| {}),
+            cpal::SampleFormat::F32 => build_stream::<f32>(&dev, config, sink, |_| {}, &shared),
+            cpal::SampleFormat::I16 => build_stream::<i16>(&dev, config, sink, |_| {}, &shared),
+            cpal::SampleFormat::I32 => build_stream::<i32>(&dev, config, sink, |_| {}, &shared),
             other => panic!("unhandled sample format {other} -- extend this probe"),
         }
         .expect("build the stream");

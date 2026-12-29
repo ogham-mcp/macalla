@@ -16,6 +16,7 @@ mod hotkey_windows;
 #[cfg(target_os = "macos")]
 mod keys;
 pub mod languages;
+pub mod memory;
 #[cfg(target_os = "macos")]
 pub mod mute;
 pub mod onboarding;

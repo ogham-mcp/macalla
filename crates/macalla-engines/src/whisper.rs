@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! Whisper through transcribe.cpp: small.en, medium.en and medium.
+//! Whisper through transcribe.cpp: small.en, medium.en and large-v3-turbo.
 //!
 //! Batch, like Parakeet: the core's segmenter cuts speech at the pauses, at
 //! most 30 s a piece, which is also Whisper's own window. What sets it apart
@@ -11,7 +11,8 @@
 //!
 //! Which model, its languages and its card copy come from its catalogue entry.
 //!
-//! Licence: Apache-2.0 on the published files; see MODELS.md.
+//! Licence: Apache-2.0 on the small.en and medium.en files, MIT on
+//! large-v3-turbo's; see MODELS.md.
 
 use crate::models::ModelSpec;
 use crate::transcribe::Batch;
@@ -133,9 +134,16 @@ impl SttEngine for WhisperEngine {
             // to 2.03 s for one stream alone, with the same words
             // (docs/benchmarks.md, "A live meeting on Whisper, one instance").
             // Two streams take turns on the model a piece at a time through
-            // `transcribe::Batch`, as Parakeet's do. The smaller Whisper
-            // models are faster on the same path, so medium.en is the case
-            // that decides it.
+            // `transcribe::Batch`, as Parakeet's do. small.en is faster on
+            // the same path. large-v3-turbo is 10 to 17 per cent slower than
+            // medium.en on the short and clinical clips on Metal (2,041
+            // against 1,741 ms on a technical fixture, 4,577 against 4,153
+            // ms on the 32 s clinical one), and faster on the longer ones,
+            // the 25 s and 2.5 minute files (docs/benchmarks.md, "Whisper
+            // large-v3-turbo, Whisper medium and Moonshine v2"); about 0.2
+            // of real time or less throughout.
+            // Two streams were not measured on turbo; at that speed they are
+            // expected to keep up as medium.en's did.
             concurrent_streams: true,
         }
     }
@@ -217,12 +225,15 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn the_prompt_carries_the_dictionary_and_puts_nothing_into_silence() {
-        use crate::models::{Store, WHISPER_MEDIUM, WHISPER_MEDIUM_EN, WHISPER_SMALL_EN};
+        use crate::models::{Store, WHISPER_LARGE_V3_TURBO, WHISPER_MEDIUM_EN, WHISPER_SMALL_EN};
         let store = Store::shared();
-        let Some((spec, path)) = [&WHISPER_SMALL_EN, &WHISPER_MEDIUM_EN, &WHISPER_MEDIUM]
-            .into_iter()
-            .find_map(|s| store.installed(s).map(|p| (s, p)))
-        else {
+        let Some((spec, path)) = [
+            &WHISPER_SMALL_EN,
+            &WHISPER_MEDIUM_EN,
+            &WHISPER_LARGE_V3_TURBO,
+        ]
+        .into_iter()
+        .find_map(|s| store.installed(s).map(|p| (s, p))) else {
             eprintln!("skipped: no Whisper model in {}", store.dir().display());
             return;
         };

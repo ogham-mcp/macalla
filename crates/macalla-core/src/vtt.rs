@@ -172,7 +172,39 @@ impl Transcript {
 /// close a tag or end a timing line. Consecutive turns from one speaker come
 /// back as one turn, as any file's do.
 pub fn write(turns: &[Turn]) -> String {
+    write_with_notes("", "", turns)
+}
+
+/// [`write`] with the person's `notes` in a `NOTE` block after the header
+/// and before the first cue, `heading` as its first line. A reader skips the
+/// block, so [`parse`] reads the same cues as without it. Notes that are
+/// empty or only whitespace write no block at all, so the file is then
+/// exactly [`write`]'s.
+///
+/// A `NOTE` block ends at a blank line and may not contain `-->`
+/// (WebVTT section 4.1), so the notes are written line by line: blank lines
+/// are left out, line ends are normalised, and `-->` is written `-- >`.
+pub fn write_with_notes(heading: &str, notes: &str, turns: &[Turn]) -> String {
     let mut out = String::from("WEBVTT\n");
+    // A lone CR ends a line in WebVTT, which `lines` does not know.
+    let notes = notes.replace("\r\n", "\n").replace('\r', "\n");
+    let lines: Vec<&str> = notes
+        .lines()
+        .map(str::trim_end)
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    if !lines.is_empty() {
+        out.push_str("\nNOTE\n");
+        let heading = collapse_ascii_whitespace(heading);
+        if !heading.is_empty() {
+            out.push_str(&heading.replace("-->", "-- >"));
+            out.push('\n');
+        }
+        for line in lines {
+            out.push_str(&line.replace("-->", "-- >"));
+            out.push('\n');
+        }
+    }
     for turn in turns {
         let text = escape(&collapse_ascii_whitespace(&turn.text));
         if text.is_empty() {
@@ -1505,5 +1537,53 @@ mod tests {
         let read = parse(&write(&turns)).unwrap();
         assert_eq!(read.skipped_blocks, 0);
         assert_eq!(read.turns(), turns);
+    }
+    fn spoken(start_ms: u64, end_ms: u64, text: &str) -> Turn {
+        Turn {
+            speaker: Some("Aoife".into()),
+            start_ms,
+            end_ms,
+            text: text.into(),
+        }
+    }
+
+    #[test]
+    fn notes_are_a_note_block_after_the_header_and_before_the_first_cue() {
+        let turns = [spoken(1_000, 2_000, "We ship on Friday.")];
+        let file = write_with_notes("My notes", "Ask about budget\nCall Ciara", &turns);
+        assert_eq!(
+            file,
+            "WEBVTT\n\nNOTE\nMy notes\nAsk about budget\nCall Ciara\n\n\
+             00:00:01.000 --> 00:00:02.000\n<v Aoife>We ship on Friday.\n"
+        );
+    }
+
+    #[test]
+    fn empty_notes_write_exactly_what_write_writes() {
+        let turns = [spoken(1_000, 2_000, "We ship on Friday.")];
+        for notes in ["", "  \n\n \t\r\n"] {
+            assert_eq!(write_with_notes("My notes", notes, &turns), write(&turns));
+        }
+    }
+
+    #[test]
+    fn notes_that_would_end_the_block_or_look_like_timing_still_read_back_as_a_valid_file() {
+        let turns = [spoken(1_000, 2_000, "One."), spoken(3_000, 4_000, "Two.")];
+        let notes = "a --> b\n\n\n---> c\r\n\r\n00:00:09.000 --> 00:00:10.000\rlast\r\r";
+        let file = write_with_notes("My notes", notes, &turns);
+        // One block before the cues: no line of it is blank, and "-->" is
+        // nowhere in it.
+        let block = file
+            .strip_prefix("WEBVTT\n\n")
+            .and_then(|rest| rest.split("\n\n").next())
+            .unwrap();
+        assert!(block.starts_with("NOTE\nMy notes\n"), "{block}");
+        assert!(!block.contains("-->"), "{block}");
+        assert!(block.contains("a --"), "{block}");
+        assert!(block.lines().all(|line| !line.trim().is_empty()), "{block}");
+        // Read back, the file has the same two cues and nothing skipped.
+        let read = parse(&file).unwrap();
+        assert_eq!(read.skipped_blocks, 0, "{file}");
+        assert_eq!(read, parse(&write(&turns)).unwrap());
     }
 }

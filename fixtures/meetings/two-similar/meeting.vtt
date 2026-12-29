@@ -1,0 +1,109 @@
+WEBVTT
+
+00:00:00.500 --> 00:00:06.098
+<v Idris>Okay, let's go through the open bugs. The first one is the crash when a note has no title.
+
+00:00:06.398 --> 00:00:10.112
+<v Wren>I can reproduce it. It only happens on the older phones.
+
+00:00:10.362 --> 00:00:13.042
+<v Idris>Is that a memory problem, or a missing check?
+
+00:00:13.342 --> 00:00:17.377
+<v Wren>A missing check. The title is empty and the list view assumes it is not.
+
+00:00:17.727 --> 00:00:20.390
+<v Sam>That sounds like a small fix. Who takes it?
+
+00:00:20.690 --> 00:00:23.101
+<v Idris>I will take it. It should be done today.
+
+00:00:23.351 --> 00:00:26.796
+<v Wren>Next is the sync delay. Some people wait a full minute.
+
+00:00:27.096 --> 00:00:32.420
+<v Idris>I saw that in the logs. The retry timer doubles every time, and it never resets.
+
+00:00:32.820 --> 00:00:35.394
+<v Wren>So after a few failures it just sits there.
+
+00:00:35.644 --> 00:00:39.132
+<v Idris>Exactly. We should cap the delay at fifteen seconds.
+
+00:00:39.432 --> 00:00:43.547
+<v Sam>Fifteen seconds sounds right to me. Can you test it on a slow connection?
+
+00:00:43.847 --> 00:00:47.056
+<v Wren>Yes. I have a throttled network set up already.
+
+00:00:47.406 --> 00:00:49.234
+<v Idris>Good. What is third on the list?
+
+00:00:49.484 --> 00:00:54.066
+<v Wren>The dark mode colours on the settings page. Some text is almost invisible.
+
+00:00:54.366 --> 00:00:56.861
+<v Idris>That one is a design bug, not a code bug.
+
+00:00:57.261 --> 00:01:00.434
+<v Sam>I will pass it to design and ask for a fix before Friday.
+
+00:01:00.734 --> 00:01:04.326
+<v Wren>While you are there, ask about the contrast on the buttons too.
+
+00:01:04.576 --> 00:01:07.838
+<v Idris>Fair point. They look faded on the dark background.
+
+00:01:08.138 --> 00:01:10.098
+<v Sam>I will add both to the same request.
+
+00:01:10.448 --> 00:01:14.283
+<v Wren>The last one is the export button. It does nothing on tablets.
+
+00:01:14.583 --> 00:01:17.361
+<v Idris>Does it do nothing, or does it fail quietly?
+
+00:01:17.611 --> 00:01:20.796
+<v Wren>It fails quietly. The log shows a permission error.
+
+00:01:21.196 --> 00:01:25.382
+<v Idris>Then we need to ask for the permission first and show a message if it is refused.
+
+00:01:25.682 --> 00:01:29.970
+<v Sam>That fits with how we handle the other permissions. Please follow the same pattern.
+
+00:01:30.270 --> 00:01:32.959
+<v Wren>I will. I can finish that one tomorrow.
+
+00:01:33.209 --> 00:01:37.119
+<v Idris>Great. That covers all four bugs. Is there anything else?
+
+00:01:37.419 --> 00:01:40.577
+<v Wren>One more. The welcome email links to the wrong page.
+
+00:01:40.827 --> 00:01:41.649
+<v Idris>Which page?
+
+00:01:41.999 --> 00:01:45.311
+<v Wren>The old pricing page, the one we removed in the spring.
+
+00:01:45.611 --> 00:01:49.362
+<v Sam>I can fix that one myself. It is only a link in the template.
+
+00:01:49.762 --> 00:01:53.600
+<v Idris>Good. Then that is five bugs, and everyone has one or two.
+
+00:01:53.900 --> 00:01:56.011
+<v Wren>I will update the board after this call.
+
+00:01:56.261 --> 00:01:59.701
+<v Idris>Thanks, Wren. Does anyone have anything else?
+
+00:02:00.001 --> 00:02:00.857
+<v Sam>Nothing from me.
+
+00:02:01.107 --> 00:02:01.893
+<v Wren>Nor from me.
+
+00:02:02.243 --> 00:02:05.310
+<v Sam>Thanks both. I will send the summary after this call.

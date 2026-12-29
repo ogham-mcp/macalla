@@ -105,6 +105,7 @@ mod tests {
             text: text.to_string(),
         };
         MeetingTranscript {
+            voices: Vec::new(),
             turns: vec![
                 turn(Some("Aoife"), 0, 2_000, "we ship on friday"),
                 turn(Some("Others"), 2_000, 5_500, "who reviews the plan"),

@@ -1,0 +1,51 @@
+WEBVTT
+
+NOTE Invented for a summary evaluation: no real people, no recorded speech.
+
+00:00:01.000 --> 00:00:16.000
+<v Padraig Connolly>Thanks for making time. We need to leave this room with a decision on offline mode. There are three options on the table and I would like each argued properly. Roisin, start with building our own.
+
+00:00:16.000 --> 00:00:31.000
+<v Roisin Kavanagh>Building our own sync gives us full control. We decide how conflicts resolve and nothing surprises us later. The downside is size. My estimate is four months, and it ties up two engineers the whole time.
+
+00:00:31.000 --> 00:00:39.000
+<v Declan Hughes>Four months is optimistic, honestly. Sync is one of those things that looks easy for the first month.
+
+00:00:39.000 --> 00:00:43.000
+<v Padraig Connolly>Noted. Helen, the open source library.
+
+00:00:43.000 --> 00:01:03.000
+<v Helen Parker>The library would take about six weeks to integrate, and it has an MIT licence, so if we ever need to we can fork it. The weak spots are two. It is maintained by one person, and its conflict handling is very basic. It simply keeps the last edit.
+
+00:01:03.000 --> 00:01:13.000
+<v Declan Hughes>Keeping the last edit sounds scary, but how often do two people edit the same record offline? Almost never in our data.
+
+00:01:13.000 --> 00:01:22.000
+<v Helen Parker>Right, I checked the logs. Under one percent of records are edited by two people on the same day.
+
+00:01:22.000 --> 00:01:27.000
+<v Padraig Connolly>Fair. Declan, you wanted to speak for the third option.
+
+00:01:27.000 --> 00:01:44.000
+<v Declan Hughes>The third option is to skip offline mode and improve the caching instead. It is cheap, about two weeks, and it makes the app feel faster for everyone. The problem is that it does not give people real offline work.
+
+00:01:44.000 --> 00:01:54.000
+<v Roisin Kavanagh>And three customers have told us they will not renew without offline. That is the part that worries me about skipping it.
+
+00:01:54.000 --> 00:02:00.000
+<v Declan Hughes>Yes, I will concede that one. Caching does not answer those three customers.
+
+00:02:00.000 --> 00:02:06.000
+<v Padraig Connolly>Okay. Before we vote, how are we doing for the quarter?
+
+00:02:06.000 --> 00:02:14.000
+<v Helen Parker>Six weeks fits in the quarter with room to spare. Four months does not fit at all.
+
+00:02:14.000 --> 00:02:30.000
+<v Padraig Connolly>Then I think it is clear. We go with the open source library. The reasons are that it fits in the quarter, the licence lets us fork it, and conflicts are rare enough for the basic handling.
+
+00:02:30.000 --> 00:02:40.000
+<v Roisin Kavanagh>I can live with that. I will keep my own sync design in a drawer in case the library fails us.
+
+00:02:40.000 --> 00:02:46.000
+<v Padraig Connolly>Sensible. Right, that is settled. Anyone for tea before the next meeting?

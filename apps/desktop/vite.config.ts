@@ -6,13 +6,15 @@ import react from "@vitejs/plugin-react";
 export default defineConfig({
   plugins: [react()],
 
-  // Two pages: the settings window and the overlay. Each Tauri window loads
-  // its own, so the overlay carries nothing the settings screen needs.
+  // Three pages: the settings window, the overlay and the meeting pill.
+  // Each Tauri window loads its own, so the small ones carry nothing the
+  // settings screen needs.
   build: {
     rollupOptions: {
       input: {
         main: "index.html",
         overlay: "overlay.html",
+        pill: "pill.html",
       },
     },
   },

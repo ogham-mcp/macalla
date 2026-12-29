@@ -19,8 +19,23 @@ The overlay has one too, at <http://localhost:1420/overlay.html?preview>:
 `overlayPreview.ts` plays the events of a dictation waiting on a model
 loading, `&loading=open` (the default) or `&loading=reload`, then, after
 `&for=` milliseconds (3000 by default; `0` stays put), the events that
-start it listening. Size the browser to the overlay's 360 by 96 to see it
-as it is drawn.
+start it listening. `&scenario=enhancement-missed` instead plays a dictation
+pasted without Enhancement because the provider refused it, with the
+refusal's notice; `&refused=` `key` (the default), `account` or `credit`
+picks the reason sentence, `credit` being the longest. Size the browser to
+the overlay's 360 by 96 to see it as it is drawn.
+
+The meeting pill has one at <http://localhost:1420/pill.html?preview>:
+`pillPreview.ts` draws the pill's own components (`pillView.tsx`) with fixed
+data, and copies of the Rust catalogue's words for it. `&state=` is
+`collapsed` (the default), `open` (the panel, 360 by 440, with a long call),
+`few` (the panel with two lines, which start right under the header),
+`dropped` (the panel with the speaker-labels notice) or `desk` (a fake 1440
+by 900 screen at half size with the pill on the right edge and a static
+lookalike of the dictation overlay at bottom-centre; `&pill=open` opens the
+pill there). A click on the pill opens it; Esc or the × collapses it. My
+notes takes typing and keeps it in the page. The clock and the partial line move each second;
+`&hold` stops them.
 
 Without `?preview`, or outside a dev server (`import.meta.env.DEV` false),
 the app behaves exactly as it does today: the first Tauri call throws
@@ -43,6 +58,15 @@ page, the Dictionary page and the Files page call when they load --
 `meeting_translation_options`, `meeting_translation_check`,
 `meeting_translation` and `meeting_running_translation`.
 
+The Meetings page has its own: `library_words`, `library_list`,
+`library_meeting`, `library_rename`, `library_set_notes`, `library_delete`
+and `library_copy`, over a few invented meetings across days that live in
+memory for the session. The sidebar's Start meeting button runs a fake live
+meeting (`meeting_live_start`, with progress each second); Finish keeps it
+in the library and opens it, Discard drops it. The meeting named "Team Sync"
+is the Files page's meeting, kept without a summary, so Summarise on its
+page can be tried.
+
 The translation card's state comes from the URL: `?preview&translation=`
 `available` (the default), `not-installed`, `unsupported`, `unavailable` or
 `done`, as `mockTauri.ts` describes.
@@ -53,6 +77,14 @@ The onboarding checklist's platform and state come from the URL too:
 `&engine=loading` the speech engine is still opening when the Files page first
 asks and opens two seconds later, followed by `dictation-state: idle`, so the Files
 page's engine line can be watched catching up.
+The checklist's two model steps (with `&setup=pending`, so the checklist
+shows) take `&speech=` `start` (the default: Apple Speech proposed) or
+`downloading` (another model chosen and on its way), and `&meetings=`
+`start` (the default), `downloading`, `live`, `slow`, `failed` or
+`skipped`, as `mockTauri.ts` describes. `model_download`, `model_cancel`,
+`engine_choose_when_ready`, `separation_offer` and `separation_skip` answer
+and keep nothing:
+the URL sets the state.
 With `&meeting=early-summary` the Files page opens while a summary runs: the
 summary's `meeting-summary` event arrives at 300 ms, before the page's first
 `meeting_current` reply at 1.2 s, which is the meeting without its summary.
@@ -86,7 +118,7 @@ breaks the build here rather than silently drifting.
 Nothing above may reach a release build. Two things enforce that:
 
 1. The `if (import.meta.env.DEV && ...)` guard in `main.tsx`, and the same
-   one in `overlay.tsx` -- Vite strips a `false` `import.meta.env.DEV`
+   one in `overlay.tsx` and `pill.tsx` -- Vite strips a `false` `import.meta.env.DEV`
    branch (and therefore these modules) out of a production build entirely.
 2. `scripts/check-no-preview.mjs`, run in CI (`ci.yml`'s `desktop ui` job)
    right after `npm run build`: it fails if the built `dist` contains

@@ -408,6 +408,7 @@ mod tests {
             paste_ms: Some(6.0),
             total_ms: 180.0,
             overruns: 0,
+            skipped: 0,
         }
     }
 

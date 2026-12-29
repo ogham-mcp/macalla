@@ -1,0 +1,109 @@
+WEBVTT
+
+00:00:00.500 --> 00:00:10.746
+<v Nora>Welcome, everyone. This is our planning session for next quarter, and we have three candidates for the main slot: offline mode, shared workspaces, and the new reporting page.
+
+00:00:11.046 --> 00:00:16.725
+<v Tomas>Offline mode is the one customers ask for most. Support gets a request about it almost every week.
+
+00:00:15.925 --> 00:00:23.621
+<v Idris>Sorry, but asking the most does not mean it is the most valuable. The reporting page is what the large accounts keep raising in renewals.
+
+00:00:23.921 --> 00:00:31.622
+<v Mina>Can I add some numbers? Last quarter, forty percent of the churn notes mentioned reporting, and only twelve percent mentioned offline.
+
+00:00:26.921 --> 00:00:27.440
+<v Wren>Right.
+
+00:00:31.022 --> 00:00:38.237
+<v Tomas>Those numbers count customers who already left. People who need offline never signed up, so they never appear in the churn notes.
+
+00:00:38.637 --> 00:00:44.556
+<v Sam>Can I ask a practical question? How much work is each one? I only know that offline mode is large.
+
+00:00:44.856 --> 00:00:48.039
+<v Nora>Wren, you scoped the sharing work. Do you have a figure?
+
+00:00:48.339 --> 00:00:55.073
+<v Wren>Roughly eight weeks for two engineers. Reporting is five weeks, and offline is closer to eleven, because of the sync conflicts.
+
+00:00:50.839 --> 00:00:51.450
+<v Idris>Yes.
+
+00:00:53.839 --> 00:00:54.446
+<v Tomas>Right.
+
+00:00:55.373 --> 00:01:00.572
+<v Mina>So reporting is the cheapest, and the large accounts want it. That seems clear to me.
+
+00:00:59.072 --> 00:01:06.734
+<v Tomas>It is the cheapest because it is the smallest. Cheap does not mean it is right. If we do reporting now, offline slips to next year.
+
+00:01:07.034 --> 00:01:12.622
+<v Nora>Let me try to find the middle. Idris, would the large accounts accept a first version of reporting?
+
+00:01:12.922 --> 00:01:56.474
+<v Idris>A first version would be enough if we are honest about what it covers. Here is what I hear in renewal calls. They do not need every chart on day one. They need three things: a monthly summary they can send to their own managers, an export they can open in a spreadsheet, and a way to see which teams are using the product and which are not. If we ship those three, and we say plainly that custom charts come later, most of them will wait. What they will not accept is silence. When we left them without a date last year, two accounts started looking at other products. So the date matters as much as the feature. If the first version has a date for the second version, I can defend it in every call. If it has no date, I cannot, and I would rather we chose something else.
+
+00:01:54.474 --> 00:01:59.428
+<v Tomas>I can accept a smaller reporting release, as long as we also write down a date for offline mode.
+
+00:01:55.274 --> 00:01:58.648
+<v Wren>I agree with that, and I would put the date in the roadmap itself.
+
+00:01:59.828 --> 00:02:07.348
+<v Mina>Then I suggest reporting first, offline second, with the offline date promised in writing. Sharing waits until the quarter after.
+
+00:02:07.648 --> 00:02:09.454
+<v Nora>Does anyone strongly disagree?
+
+00:02:09.854 --> 00:02:11.211
+<v Tomas>No, I can live with that.
+
+00:02:11.511 --> 00:02:16.763
+<v Sam>I do not disagree, but I want a check in at week six, so we can stop if reporting runs long.
+
+00:02:14.011 --> 00:02:14.774
+<v Wren>Good idea.
+
+00:02:17.063 --> 00:02:21.664
+<v Nora>Done. We will check at week six. Mina, will you write up the decision?
+
+00:02:21.914 --> 00:02:23.556
+<v Mina>Yes, I will send it today.
+
+00:02:23.056 --> 00:02:25.359
+<v Idris>And I will tell the large accounts on Monday.
+
+00:02:25.659 --> 00:02:32.797
+<v Wren>One more thing on staffing. Reporting needs two engineers, and Tomas and I are both booked on the offline design until the end of the month.
+
+00:02:32.097 --> 00:02:37.796
+<v Tomas>That is true, but the design work is mostly finished. I can move to reporting in two weeks.
+
+00:02:38.096 --> 00:02:43.136
+<v Nora>Two weeks is too late for a five week project. Can anyone cover the first two weeks?
+
+00:02:39.596 --> 00:02:40.224
+<v Mina>Possibly.
+
+00:02:43.436 --> 00:02:50.861
+<v Idris>I know a contractor who built the export tool for another team. She could start on Monday, and she would only need a few days to learn our data model.
+
+00:02:51.261 --> 00:02:55.667
+<v Sam>Is there budget for that? I would need to ask finance before we promise anything.
+
+00:02:55.067 --> 00:02:58.924
+<v Mina>I have some room in the quarterly budget. Enough for about three weeks.
+
+00:02:59.224 --> 00:03:05.871
+<v Nora>Good. Mina, please confirm the figure with finance, and Idris, please ask her if she is free.
+
+00:03:01.724 --> 00:03:02.604
+<v Tomas>Sounds good.
+
+00:03:06.121 --> 00:03:07.845
+<v Idris>I will message her this afternoon.
+
+00:03:08.145 --> 00:03:09.893
+<v Nora>Thank you all. We are done.

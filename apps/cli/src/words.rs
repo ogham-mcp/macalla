@@ -6,9 +6,14 @@
 //! data, fills a placeholder. Apple Intelligence and each kind of server have
 //! sentences of their own, worded as the desktop overlay words them.
 
+use macalla_core::meetings::VoicesLost;
 use macalla_platform::paste::NotDelivered;
+use macalla_session::live_meeting::SeparationDropped;
 use macalla_session::{providers, EnhancementOutcome, EnhancingWith, ENHANCEMENT_WAIT};
 use std::time::Duration;
+
+/// `--help` for `--gpu`.
+pub const GPU_HELP: &str = "Run local speech models on the graphics card (Windows; off by default)";
 
 /// A provider's own name for its id, or the id as it is when no provider has
 /// it.
@@ -61,26 +66,26 @@ pub fn pasted_without_enhancement(
         (OutOfTime, EnhancingWith::AppleIntelligence) => {
             format!("  pasted without enhancement: Apple Intelligence took longer than {seconds} s")
         }
-        (Failed, EnhancingWith::AppleIntelligence) => {
+        (Failed(_), EnhancingWith::AppleIntelligence) => {
             "  pasted without enhancement: Apple Intelligence didn't answer".to_string()
         }
         (OutOfTime, EnhancingWith::ServerOnThisComputer) => format!(
             "  pasted without enhancement: this computer's server took longer than {seconds} s"
         ),
-        (Failed, EnhancingWith::ServerOnThisComputer) => {
+        (Failed(_), EnhancingWith::ServerOnThisComputer) => {
             "  pasted without enhancement: this computer's server didn't answer".to_string()
         }
         (OutOfTime, EnhancingWith::Server) => {
             format!("  pasted without enhancement: your own server took longer than {seconds} s")
         }
-        (Failed, EnhancingWith::Server) => {
+        (Failed(_), EnhancingWith::Server) => {
             "  pasted without enhancement: your own server didn't answer".to_string()
         }
         (OutOfTime, EnhancingWith::Provider(id)) => {
             let provider = provider_name(id);
             format!("  pasted without enhancement: {provider} took longer than {seconds} s")
         }
-        (Failed, EnhancingWith::Provider(id)) => {
+        (Failed(_), EnhancingWith::Provider(id)) => {
             let provider = provider_name(id);
             format!("  pasted without enhancement: {provider} didn't answer")
         }
@@ -96,6 +101,68 @@ pub const LIVE_MICROPHONE_ONLY: &str = "live meeting from the microphone only --
 /// Said once the live meeting is recording.
 pub const LIVE_RECORDING: &str = "recording -- press Enter or Ctrl-C to stop and print what was \
                                   heard, or Ctrl-C twice to throw it away";
+
+/// Said after the turns of a live meeting that stopped telling the voices on
+/// the call apart before it ended, for each reason: this computer could not
+/// keep up, whether it fell behind mid-call or could not finish in time at
+/// the end, or the separator failed, after it had told a voice apart or
+/// before any. Once labels stop, every line from the call is printed as
+/// Others, not only those after. The CLI's own meeting hears the microphone
+/// alone and never separates, so this is for a meeting that does.
+pub fn separation_dropped(why: SeparationDropped) -> &'static str {
+    match why {
+        SeparationDropped::FellBehind | SeparationDropped::SlowToFinish => {
+            "  ! speaker labels stopped because this computer could not keep up with telling the \
+             voices apart; every line from the call is printed as Others"
+        }
+        SeparationDropped::Failed => {
+            "  ! speaker labels stopped because macalla could not tell the voices apart; every \
+             line from the call is printed as Others"
+        }
+        SeparationDropped::FailedBeforeAnyVoice => {
+            "  ! speaker labels were off for this meeting, because macalla could not tell the \
+             voices apart"
+        }
+    }
+}
+
+/// Said after a recording heard as a meeting, when its voices could not be
+/// told apart, for each reason: this computer could not keep up, or the
+/// separator failed. The words are all printed either way.
+pub fn voices_lost(why: VoicesLost) -> &'static str {
+    match why {
+        VoicesLost::FellBehind | VoicesLost::SlowToFinish => {
+            "  ! macalla could not tell the voices apart in this meeting, because this computer \
+             could not keep up; all the words are printed"
+        }
+        VoicesLost::Failed => {
+            "  ! macalla could not tell the voices apart in this meeting; all the words are printed"
+        }
+    }
+}
+
+/// Said when `summarise` or `ask` is given a transcript file that cannot be
+/// read as one: a `.vtt` without the header, an `.srt` with no cue, a file
+/// with no words. One whole sentence per reason, the path being data. `None`
+/// for any other error, which keeps its own text.
+pub fn transcript_unreadable(error: &macalla_session::Error) -> Option<String> {
+    use macalla_session::Error;
+    match error {
+        Error::NotSrt { path } => Some(format!(
+            "{} does not look like an SRT file: it holds no cue with words in it.",
+            path.display()
+        )),
+        Error::NotWebVtt { path } => Some(format!(
+            "{} does not look like a WebVTT file: it does not start with WEBVTT.",
+            path.display()
+        )),
+        Error::EmptyTranscript { path } => Some(format!(
+            "{} has no words in it, so there is nothing to work from.",
+            path.display()
+        )),
+        _ => None,
+    }
+}
 
 /// Said after the turns of a live meeting that stopped early and kept what
 /// it heard: why it stopped. One whole sentence per reason; a device's name,
@@ -465,21 +532,221 @@ pub fn translate_failed(error: &macalla_core::translate::TranslateError) -> Stri
 /// same English as the desktop app's catalogue
 /// (`apps/desktop/src-tauri/src/meeting_words.rs`: `KEY_POINTS`,
 /// `DECISIONS`, `ACTION_ITEMS`, `MARKDOWN_TRANSCRIPT`,
-/// `SUMMARY_OUT_OF_DATE`); change the two together. The CLI's Markdown has no
-/// summary, so only the transcript's heading is ever written; the rest are
+/// `MY_NOTES`, `SUMMARY_OUT_OF_DATE`); change the two together. The CLI's
+/// Markdown has no summary and no notes, so only the transcript's heading is
+/// ever written; the rest are
 /// here because the writer takes them all.
 pub const MARKDOWN: macalla_core::markdown::Words<'static> = macalla_core::markdown::Words {
     key_points: "Key points",
     decisions: "Decisions",
     action_items: "Action items",
+    notes: "My notes",
     transcript: "Transcript",
     summary_out_of_date: "This summary was written before the transcript was corrected, so some \
                           quotes may no longer match it. Summarise again to bring it up to date.",
 };
 
+/// After a summary item whose quote is in the notes the person gave with
+/// `--notes` and not in the transcript. Shown in brackets after the quote.
+pub const SUMMARY_FROM_NOTES: &str = "from your notes";
+
+/// Said when the file `--notes` names cannot be read. `path` is data, as the
+/// person gave it.
+pub fn notes_not_read(path: &str) -> String {
+    format!("could not read the notes in {path}")
+}
+
+/// Said once before the summary when `--notes` held more than one call carries
+/// and only its start was sent.
+pub const SUMMARY_NOTES_SHORTENED: &str =
+    "the notes were shortened to fit the summary: only their start was sent";
+
+/// The first line of the follow-up `--follow-up` prints.
+pub const FOLLOW_UP_OPENING: &str = "Thanks for today. Here is what we agreed.";
+
+/// The heading over the follow-up's decisions.
+pub const FOLLOW_UP_DECIDED: &str = "Decided";
+
+/// The heading over the follow-up's actions.
+pub const FOLLOW_UP_ACTIONS: &str = "Actions";
+
+/// An action in the follow-up whose owner is known. `owner` and `text` are
+/// data.
+pub fn follow_up_action_owned(owner: &str, text: &str) -> String {
+    format!("{owner}: {text}")
+}
+
+/// Printed in place of the follow-up when the summary kept no decision and no
+/// action.
+pub const NO_FOLLOW_UP: &str =
+    "there is nothing to put in a follow-up: the summary kept no decisions or actions";
+
+/// In place of a part's lists, when the model's reply reached the length it
+/// was allowed to write before it finished, so none of it was used. Asking
+/// again gives the same reply, so this does not suggest it. Draft wording,
+/// for review.
+pub const SUMMARY_PART_CUT: &str = "Could not summarise this part: the reply ran longer than the \
+                                    model could write, so none of it is used. Another \
+                                    provider, through --endpoint, --anthropic or --pool, may \
+                                    manage it.";
+
+/// `macalla ask`'s one-line help.
+pub const ASK_ABOUT: &str =
+    "Ask a question of one meeting transcript, answered only in points that quote it.";
+
+/// `macalla ask`'s long help. "300" is `QUESTION_MAX_CHARS` and "five" is
+/// `MAX_POINTS` in `macalla_core::meeting_ask`; a test holds them together.
+pub const ASK_LONG_ABOUT: &str = "Ask a question of one meeting transcript, answered only in \
+points that quote it.
+
+The answer is up to five points, and each ends with a quote checked word for word against the \
+transcript. A point whose quote is not found is left out, and when none is left, the meeting \
+does not answer the question.
+
+Takes a WebVTT or SRT file, which keeps its speakers, or plain text, which has none. The \
+transcript and the question go to one provider, chosen with the same flags as summarise: Apple \
+Intelligence on this Mac when no flag names another. Where they go is printed before anything is \
+sent. Your notes are not sent.";
+
+/// `macalla ask`'s help for the file.
+pub const ASK_PATH_HELP: &str = "The transcript file: .vtt, .srt, or plain text.";
+
+/// `macalla ask`'s help for the question.
+pub const ASK_QUESTION_HELP: &str = "The question, in quotes. Up to 300 characters are sent; a \
+                                     longer one is cut at a word, and the cut is said.";
+
+/// `macalla ask`'s help for `--json`.
+pub const ASK_JSON_HELP: &str = "Print the answer as JSON.";
+
+/// Said before anything is sent: where the transcript and the question go.
+/// `destination` is the provider's label, which is data.
+pub fn ask_goes_to(destination: &str, local: bool) -> String {
+    match local {
+        true => format!("the transcript and the question go to: {destination} (on this machine)"),
+        false => {
+            format!("the transcript and the question go to: {destination} (off this machine)")
+        }
+    }
+}
+
+/// Said when the question holds nothing but whitespace.
+pub const ASK_NO_QUESTION: &str = "the question is empty: give it in quotes after the file";
+
+/// Said once before the answer when the question was cut to fit.
+pub const ASK_QUESTION_SHORTENED: &str =
+    "the question was longer than 300 characters, so only its start was sent";
+
+/// In place of points, when every part was asked and none answered.
+pub const ASK_NOT_ANSWERED: &str = "This meeting does not answer the question.";
+
+/// In place of points, when no part that was asked answered but some could
+/// not be asked.
+pub const ASK_NOT_KNOWN: &str = "No part that was asked answers the question, but some parts \
+                                 could not be asked, so the meeting may still answer it.";
+
+/// After the points, when some parts of the meeting could not be asked.
+pub const ASK_PARTIAL: &str = "Some parts of the meeting could not be asked, so there may be more.";
+
+/// One point of an answer: when its quote was said, who said it, the point
+/// and its quote. `time`, `speaker`, `text` and `quote` are data.
+pub fn ask_point(time: &str, speaker: Option<&str>, text: &str, quote: &str) -> String {
+    match speaker {
+        Some(speaker) => format!("{time} {speaker}: {text} \"{quote}\""),
+        None => format!("{time} {text} \"{quote}\""),
+    }
+}
+
+/// After the points, when a cap left some out. `max` is the answer's cap and
+/// `per_part` each part's.
+pub fn ask_cut(count: usize, max: usize, per_part: usize) -> String {
+    match count {
+        1 => format!(
+            "1 more point was left out: an answer holds at most {max}, and each part of the \
+             meeting gives at most {per_part}."
+        ),
+        _ => format!(
+            "{count} more points were left out: an answer holds at most {max}, and each part of \
+             the meeting gives at most {per_part}."
+        ),
+    }
+}
+
+/// Said for a part that could not be asked. `error` is the developer text of
+/// the failure.
+pub fn ask_part_failed(part: usize, of: usize, error: &str) -> String {
+    format!("part {part} of {of} could not be asked: {error}")
+}
+
+/// The command's error when no part of the transcript could be asked.
+pub const ASK_EVERY_PART_FAILED: &str = "no part of the transcript could be asked";
+
+/// Said by `macalla models list` for a model Macalla no longer offers whose
+/// file, or part of one, is still in the store: `id` and `name` are the old
+/// model's, `replacement` the name of the one that took its place, and
+/// `megabytes` the old file's size.
+pub fn replaced_model_on_disk(id: &str, name: &str, replacement: &str, megabytes: u64) -> String {
+    format!(
+        "  {id} -- {name}: replaced by {replacement}, and its {megabytes} MB file is still here. \
+         `macalla models remove {id}` deletes it"
+    )
+}
+
+/// Said by `macalla models list` when only part of a download of a model
+/// Macalla no longer offers is in the store: `megabytes` is what is on
+/// disk.
+pub fn replaced_model_partial(id: &str, name: &str, replacement: &str, megabytes: u64) -> String {
+    format!(
+        "  {id} -- {name}: replaced by {replacement}, and {megabytes} MB of a download of it is \
+         still here. `macalla models remove {id}` deletes it"
+    )
+}
+
+/// The error from `macalla models download` or `import` for a model Macalla
+/// no longer offers: `id` is the old model's, `replacement` the id of the
+/// one that took its place.
+pub fn replaced_not_offered(id: &str, replacement: &str) -> String {
+    format!(
+        "{id} has been replaced by {replacement} and is no longer downloaded. `macalla models \
+         download {replacement}` gets the new one"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_replaced_models_file_is_said_whole_with_how_to_remove_it() {
+        assert_eq!(
+            replaced_model_on_disk(
+                "whisper-medium",
+                "Whisper medium",
+                "Whisper large-v3-turbo",
+                831
+            ),
+            "  whisper-medium -- Whisper medium: replaced by Whisper large-v3-turbo, and its \
+             831 MB file is still here. `macalla models remove whisper-medium` deletes it"
+        );
+    }
+
+    #[test]
+    fn a_replaced_models_part_file_and_a_refused_download_are_said_whole() {
+        assert_eq!(
+            replaced_model_partial(
+                "whisper-medium",
+                "Whisper medium",
+                "Whisper large-v3-turbo",
+                2
+            ),
+            "  whisper-medium -- Whisper medium: replaced by Whisper large-v3-turbo, and 2 MB of \
+             a download of it is still here. `macalla models remove whisper-medium` deletes it"
+        );
+        assert_eq!(
+            replaced_not_offered("whisper-medium", "whisper-large-v3-turbo"),
+            "whisper-medium has been replaced by whisper-large-v3-turbo and is no longer \
+             downloaded. `macalla models download whisper-large-v3-turbo` gets the new one"
+        );
+    }
 
     #[test]
     fn a_model_load_is_said_whole_with_the_engine_named() {
@@ -546,6 +813,50 @@ mod tests {
     }
 
     #[test]
+    fn each_reason_the_voices_were_not_told_apart_is_its_own_whole_sentence() {
+        let dropped = [
+            SeparationDropped::FellBehind,
+            SeparationDropped::SlowToFinish,
+            SeparationDropped::Failed,
+            SeparationDropped::FailedBeforeAnyVoice,
+        ]
+        .map(separation_dropped);
+        let lost = [
+            VoicesLost::FellBehind,
+            VoicesLost::SlowToFinish,
+            VoicesLost::Failed,
+        ]
+        .map(voices_lost);
+        for sentence in dropped.iter().chain(&lost) {
+            assert!(sentence.starts_with("  ! "), "{sentence:?}");
+            assert!(!sentence[4..].contains("  "), "{sentence:?}");
+            assert!(sentence.contains("voices apart"), "{sentence:?}");
+        }
+        // Falling behind and being slow to finish are the same thing to the
+        // person: this computer could not keep up.
+        assert_eq!(dropped[0], dropped[1]);
+        assert_eq!(
+            dropped[0],
+            "  ! speaker labels stopped because this computer could not keep up with telling the \
+             voices apart; every line from the call is printed as Others"
+        );
+        assert_ne!(dropped[0], dropped[2]);
+        assert_ne!(dropped[2], dropped[3]);
+        // Only a separator that never told a voice apart showed no label.
+        assert!(dropped[2].contains("Others") && !dropped[3].contains("Others"));
+        assert_eq!(lost[0], lost[1]);
+        assert_eq!(
+            lost[0],
+            "  ! macalla could not tell the voices apart in this meeting, because this computer \
+             could not keep up; all the words are printed"
+        );
+        assert!(!lost[2].contains("keep up"));
+        assert!(lost
+            .iter()
+            .all(|s| s.ends_with("all the words are printed")));
+    }
+
+    #[test]
     fn the_live_meeting_says_it_hears_the_microphone_alone() {
         assert!(LIVE_MICROPHONE_ONLY.contains("microphone only"));
         assert!(
@@ -600,7 +911,7 @@ mod tests {
             Some("  pasted without enhancement: OpenAI took longer than 5 s")
         );
         assert_eq!(
-            said(EnhancementOutcome::Failed, &openai).as_deref(),
+            said(EnhancementOutcome::Failed(None), &openai).as_deref(),
             Some("  pasted without enhancement: OpenAI didn't answer")
         );
         assert_eq!(
@@ -613,7 +924,7 @@ mod tests {
         );
         assert_eq!(
             said(
-                EnhancementOutcome::Failed,
+                EnhancementOutcome::Failed(None),
                 &EnhancingWith::AppleIntelligence
             )
             .as_deref(),
@@ -624,7 +935,7 @@ mod tests {
             Some("  pasted without enhancement: your own server took longer than 5 s")
         );
         assert_eq!(
-            said(EnhancementOutcome::Failed, &EnhancingWith::Server).as_deref(),
+            said(EnhancementOutcome::Failed(None), &EnhancingWith::Server).as_deref(),
             Some("  pasted without enhancement: your own server didn't answer")
         );
         assert_eq!(
@@ -637,7 +948,7 @@ mod tests {
         );
         assert_eq!(
             said(
-                EnhancementOutcome::Failed,
+                EnhancementOutcome::Failed(None),
                 &EnhancingWith::ServerOnThisComputer
             )
             .as_deref(),
@@ -652,9 +963,63 @@ mod tests {
     }
 
     #[test]
+    fn the_ask_help_says_the_limits_the_core_keeps() {
+        use macalla_core::meeting_ask::{MAX_POINTS, QUESTION_MAX_CHARS};
+        assert_eq!(QUESTION_MAX_CHARS, 300);
+        assert!(ASK_QUESTION_HELP.contains("300 characters"));
+        assert!(ASK_QUESTION_SHORTENED.contains("300 characters"));
+        assert_eq!(MAX_POINTS, 5);
+        assert!(ASK_LONG_ABOUT.contains("up to five points"));
+    }
+
+    #[test]
+    fn an_answer_point_is_said_with_its_time_and_speaker_when_known() {
+        assert_eq!(
+            ask_point("1:05", Some("Aoife"), "Friday", "we ship on Friday"),
+            "1:05 Aoife: Friday \"we ship on Friday\""
+        );
+        assert_eq!(
+            ask_point("0:00", None, "Friday", "we ship on Friday"),
+            "0:00 Friday \"we ship on Friday\""
+        );
+        assert_eq!(
+            ask_cut(1, 5, 3),
+            "1 more point was left out: an answer holds at most 5, and each part of the meeting \
+             gives at most 3."
+        );
+        assert_eq!(
+            ask_cut(3, 5, 3),
+            "3 more points were left out: an answer holds at most 5, and each part of the \
+             meeting gives at most 3."
+        );
+    }
+
+    #[test]
     fn the_refusal_says_what_stopped_it_and_where_to_go() {
         let said = could_not_paste(NotDelivered::NotTrustedForAccessibility);
         assert!(said.contains("Accessibility"));
         assert!(said.contains("System Settings"));
+    }
+
+    #[test]
+    fn an_unreadable_transcript_file_says_which_and_why() {
+        use macalla_session::Error;
+        let path = std::path::PathBuf::from("/tmp/meeting.srt");
+        let said: Vec<String> = [
+            Error::NotSrt { path: path.clone() },
+            Error::NotWebVtt { path: path.clone() },
+            Error::EmptyTranscript { path: path.clone() },
+        ]
+        .iter()
+        .map(|error| transcript_unreadable(error).expect("a sentence"))
+        .collect();
+        for sentence in &said {
+            assert!(sentence.contains("/tmp/meeting.srt"), "{sentence}");
+            assert!(sentence.ends_with('.'), "{sentence}");
+        }
+        assert!(said[0].contains("SRT") && said[1].contains("WebVTT"));
+        assert_ne!(said[0], said[1]);
+        assert_ne!(said[1], said[2]);
+        assert_eq!(transcript_unreadable(&Error::NothingHeard), None);
     }
 }

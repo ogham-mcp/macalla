@@ -35,15 +35,42 @@
 //! A first draft, for review.
 
 use macalla_platform::system_audio::OpenError;
-use macalla_session::live_meeting::{SignalHealth, OTHERS, YOU};
+use macalla_session::live_meeting::{SeparationDropped, SignalHealth, OTHERS, YOU};
+use macalla_session::recording::RecordingStopped;
 use macalla_session::Error;
 
 /// The Files page's live meeting card: its heading.
 pub(crate) const HEADING: &str = "Live meeting";
 
-/// The live meeting card's one sentence.
-pub(crate) const ABOUT: &str = "Turn a call, or a meeting in the room, into text while it \
-                                happens. The sound is heard on this Mac and not kept.";
+/// The live meeting card's one sentence. The sound is kept in pieces while
+/// the meeting runs, so a crash keeps what was said, and deleted once the
+/// meeting is kept, discarded or held by a quit.
+pub(crate) const ABOUT: &str =
+    "Turn a call, or a meeting in the room, into text while it happens. \
+                                The sound stays on this computer only until the meeting's text is \
+                                ready, and is then deleted.";
+
+/// [`ABOUT`], when the person keeps meetings' recordings: the sound is not
+/// deleted once the text is ready. A meeting a quit held has no place in
+/// the library yet, so its sound still goes at the quit.
+pub(crate) const ABOUT_KEPT: &str = "Turn a call, or a meeting in the room, into text while it \
+                                     happens. The sound stays on this computer with the meeting \
+                                     until you delete the meeting for good, unless Macalla quits \
+                                     while it is recording.";
+
+/// The General page's card for keeping meeting recordings: its heading.
+pub(crate) const KEEP_AUDIO_HEADING: &str = "Meeting recordings";
+
+/// That card's one sentence.
+pub(crate) const KEEP_AUDIO_ABOUT: &str =
+    "Whether a live meeting's sound stays on this computer after its text is ready.";
+
+/// That card's switch.
+pub(crate) const KEEP_AUDIO_LABEL: &str = "Keep meeting recordings";
+
+/// Under that switch while it is on: turned off, the recordings kept so far
+/// are deleted then and there (`files::set_keep_audio`).
+pub(crate) const KEEP_AUDIO_OFF_NOTE: &str = "Turning this off deletes the recordings kept so far.";
 
 /// The button that starts a live meeting.
 pub(crate) const START: &str = "Start a live meeting";
@@ -80,6 +107,12 @@ pub(crate) fn speaker(name: &str) -> String {
     }
 }
 
+/// What a voice told apart on the other side of a call is called until the
+/// person names it: "Speaker 2". `{n}` is its number, from 1.
+pub(crate) fn voice_label(n: u8) -> String {
+    format!("Speaker {n}")
+}
+
 /// Where a summary item's quote was said, shown beside the quote, which goes
 /// to that turn in the transcript when pressed: "{speaker}, {time}".
 /// `{speaker}` is the turn's speaker as the page shows them, and `{time}`
@@ -113,6 +146,14 @@ pub(crate) const ACTION_ITEMS: &str = "Action items";
 /// the two together.
 pub(crate) const MARKDOWN_TRANSCRIPT: &str = "Transcript";
 
+/// The heading above the person's notes wherever a meeting is copied or
+/// saved: Copy and Save as text put it on a line above them, Markdown
+/// writes it as a level-2 heading, and WebVTT as the first line of the
+/// `NOTE` block. The CLI has no notes of its own to write, but its Markdown
+/// writer takes this heading too, in `apps/cli/src/words.rs` (`MARKDOWN`);
+/// change the two together.
+pub(crate) const MY_NOTES: &str = "My notes";
+
 /// The label beside the Files card's one choice of format: what the
 /// current meeting's Save button writes, and what each file of a batch is
 /// saved as.
@@ -140,12 +181,18 @@ pub(crate) const FORMAT_MARKDOWN: &str = "Markdown (.md)";
 
 /// Below the current meeting's buttons, when it has a summary: which
 /// format keeps it too, since only Markdown export writes the summary
-/// alongside the transcript. The no-summary case ("The transcript is gone
+/// alongside the transcript. The other formats leave it out; the notes
+/// go with the transcript wherever the format has a place for them. The no-summary case ("The transcript is gone
 /// when you quit, unless you save it.") is unchanged inline JSX, not moved
 /// here, since this entry is the only one of the pair that is new wording.
 pub(crate) const TRANSCRIPT_AND_SUMMARY_GONE_UNLESS_MARKDOWN: &str =
     "The transcript and its summary are gone when you quit. Saving as Markdown keeps both; \
-     the other formats keep the transcript alone.";
+     the other formats leave the summary out.";
+
+/// Beside the Files card's choice of format when SRT is chosen: SRT has no
+/// place for the person's notes, so a file saved in it leaves them out.
+pub(crate) const SRT_LEAVES_OUT_NOTES: &str =
+    "SRT has no place for your notes, so they are left out of this format.";
 
 /// When the Downloads folder cannot be found, for anything that writes there:
 /// a Files-page meeting in any format, a batch, or the dictionary's shared
@@ -328,6 +375,12 @@ pub(crate) const EDIT_EMPTY: &str =
 pub(crate) const EDIT_STALE: &str =
     "That transcript is no longer on the Files page, so the correction was not saved.";
 
+/// A correction was sent for a turn whose words are no longer the ones the
+/// Edit box opened on: the transcript was heard again, or changed, while it
+/// was open.
+pub(crate) const EDIT_TURN_CHANGED: &str = "That line changed while you were correcting it, so \
+                                            the correction was not saved. Edit it again.";
+
 /// A correction was sent for a turn the meeting does not have.
 pub(crate) const EDIT_NO_SUCH_TURN: &str =
     "That turn is not in the transcript, so the correction was not saved.";
@@ -361,9 +414,69 @@ pub(crate) fn call_health(health: SignalHealth) -> &'static str {
 /// (`files::NO_CALL_SOUND_AFTER_MS`). A refused permission gives silence
 /// and no error, so this is the only sign of one; it cannot tell a refusal
 /// from a call where nobody has spoken, and says so.
+#[cfg(not(windows))]
 pub(crate) const NO_CALL_SOUND_YET: &str = "No sound from the call yet. If someone on the call is \
                                             speaking, check that Macalla may record system audio, \
                                             under Privacy & Security in System Settings.";
+
+/// Windows' own: no permission stands between Macalla and the outputs, so
+/// silence most likely means the call plays on an output that is neither
+/// default. Reached only in a build that turns Windows call audio on.
+#[cfg(windows)]
+pub(crate) const NO_CALL_SOUND_YET: &str = "No sound from the call yet. If someone on the call is \
+                                            speaking, check that the call app plays through your \
+                                            default speakers or headset, under Sound in Windows \
+                                            Settings.";
+
+/// Said while a live meeting runs, once it has stopped telling the voices on
+/// the call apart, for each reason (`files::live_progress`): this computer
+/// could not keep up, whether it fell behind mid-call or could not finish in
+/// time at the end, or the separator failed, after it had told a voice apart
+/// or before any, when no label was ever shown. Once they stop, every line
+/// so far is drawn again as Others too, not only those still to come.
+pub(crate) fn separation_dropped(why: SeparationDropped) -> &'static str {
+    match why {
+        SeparationDropped::FellBehind | SeparationDropped::SlowToFinish => {
+            "Speaker labels stopped because this computer could not keep up with telling the \
+             voices apart. Everyone on the call now shows as Others."
+        }
+        SeparationDropped::FailedBeforeAnyVoice => {
+            "Speaker labels are off for this call, because Macalla could not tell the voices \
+             apart."
+        }
+        SeparationDropped::Failed => {
+            "Speaker labels stopped because Macalla could not tell the voices apart. Everyone on \
+             the call now shows as Others."
+        }
+    }
+}
+
+/// Said while a live meeting runs, once the call's sound has moved to
+/// another output and Macalla followed it (`files::live_progress`). The
+/// meeting goes on.
+pub(crate) const CALL_AUDIO_MOVED: &str =
+    "The call's sound moved to another output, and Macalla followed it.";
+
+/// Said while a live meeting runs, once its sound has stopped being saved
+/// as it goes, for each reason (`files::live_progress`). The meeting goes
+/// on; only a crash from then on would lose what is said.
+pub(crate) fn recording_stopped(reason: RecordingStopped) -> &'static str {
+    match reason {
+        RecordingStopped::DiskFull => {
+            "The disk is full, so the meeting's sound is no longer saved as it goes. The meeting \
+             goes on, but if Macalla closes unexpectedly, what is said from now on is lost."
+        }
+        RecordingStopped::Refused => {
+            "Macalla is not allowed to save the meeting's sound, so it is no longer saved as it \
+             goes. The meeting goes on, but if Macalla closes unexpectedly, what is said from now \
+             on is lost."
+        }
+        RecordingStopped::Failed => {
+            "The meeting's sound could not be saved as it goes. The meeting goes on, but if \
+             Macalla closes unexpectedly, what is said from now on is lost."
+        }
+    }
+}
 
 /// Why a meeting hears the microphone alone: the call's sound could not be
 /// opened. Said while it runs.
@@ -373,8 +486,13 @@ pub(crate) fn microphone_only(reason: &OpenError) -> &'static str {
             "Recording a call's sound works on macOS only for now, so this meeting hears your \
              microphone alone."
         }
+        OpenError::NoRenderDevice => {
+            "There is no sound output to hear the call from, so this meeting hears your \
+             microphone alone."
+        }
         OpenError::OwnProcessUnknown
         | OpenError::CoreAudio { .. }
+        | OpenError::Wasapi { .. }
         | OpenError::Format(_)
         | OpenError::Chain(_) => {
             "The call's sound could not be opened, so this meeting hears your microphone alone."
@@ -398,6 +516,11 @@ pub(crate) fn ended_early(error: &Error) -> String {
              headphones connect. What was heard until then is kept."
                 .to_string()
         }
+        Error::CallAudioDeviceChanged => {
+            "The call's sound moved to an output Macalla could not follow, so the meeting stopped \
+             there. What was heard until then is kept."
+                .to_string()
+        }
         Error::Platform(Platform::DeviceLost(device)) => format!(
             "The meeting stopped early because {device} went away. What was heard until then is \
              kept."
@@ -416,6 +539,28 @@ pub(crate) fn ended_early(error: &Error) -> String {
     }
 }
 
+/// A kept summary's part that could not be summarised when it was made.
+pub(crate) const PART_NOT_SUMMARISED: &str =
+    "This part of the meeting could not be summarised. Summarise it again to try once more.";
+
+/// A summary's part whose reply reached the length the model was allowed to
+/// write before it finished, so none of it was used. The model answers the
+/// same way each time it is asked the same thing, so this does not suggest
+/// asking again. Draft wording, for review.
+pub(crate) const PART_REPLY_CUT: &str = "The summary of this part ran longer than the model \
+                                         could write, so it was left out. Another Enhancement \
+                                         choice on the Models page may manage it.";
+
+/// Said when a change to who spoke could not be made: the meeting, the line
+/// or the speaker is no longer as the page showed it, or the library could
+/// not be written.
+pub(crate) const SPEAKER_NOT_CHANGED: &str =
+    "That change to who spoke could not be made. Open the meeting again and try once more.";
+
+/// The meetings library's database could not be opened, read or written.
+pub(crate) const LIBRARY_UNAVAILABLE: &str =
+    "Your meetings could not be read or saved just now. Try again.";
+
 /// The engine's streams cannot share one instance, and a second would not
 /// load. The engine is loaded, so the likely cause is memory.
 pub(crate) const SECOND_ENGINE: &str = "The speech engine could not be loaded a second time for \
@@ -431,6 +576,10 @@ pub(crate) const WENT_WRONG_BEFORE_ANY_WORDS: &str =
 pub(crate) const CALL_CHANGED_BEFORE_ANY_WORDS: &str =
     "The call's sound changed before anything was heard, so the meeting stopped. Start it again.";
 
+/// The call's sound output changed before anything was heard.
+pub(crate) const CALL_DEVICE_CHANGED_BEFORE_ANY_WORDS: &str =
+    "The sound output changed before anything was heard, so the meeting stopped. Start it again.";
+
 /// The call's sound opened and would not start.
 pub(crate) const CALL_WOULD_NOT_START: &str =
     "The call's sound could not be started, so the meeting did not start.";
@@ -440,6 +589,101 @@ pub(crate) const CALL_WOULD_NOT_START: &str =
 pub(crate) const HELD_FROM_QUIT: &str = "Macalla quit while this meeting was recording, so what \
                                          was heard was held for you. Copy it or save it to keep \
                                          it; Clear lets it go.";
+
+/// Shown above a live meeting rebuilt at launch from the sound saved while
+/// it ran: Macalla ended without the meeting being stopped, so it is kept
+/// in the library as far as its sound goes.
+pub(crate) const RECOVERED: &str = "Macalla closed unexpectedly while this meeting was recording. \
+                                    It was rebuilt from the sound saved as it ran and kept in \
+                                    Meetings, so its last moments may be missing.";
+
+/// Said when other work is started while a meeting a crash left is being
+/// rebuilt at launch. A live meeting is not refused: it puts the rebuilding
+/// off to the next launch.
+pub(crate) const RECOVERY_BUSY: &str = "A meeting is being rebuilt from the sound saved before \
+                                        Macalla closed. Wait for it to finish, or start a live \
+                                        meeting to leave it for next time.";
+
+/// The Files page's line while a meeting a crash left is being rebuilt, as
+/// a file's name is shown while it is heard.
+pub(crate) const RECOVERING: &str =
+    "Rebuilding a meeting from the sound saved before Macalla closed.";
+
+/// On the Files page for a meeting a crash left that could not be rebuilt
+/// after three launches. `{date}` is the day its sound is deleted, written
+/// by the page in the person's own format.
+pub(crate) const UNRECOVERED: &str = "A meeting Macalla was recording when it closed could not be \
+                                      rebuilt. Its sound stays on this computer until {date}, then \
+                                      it is deleted.";
+
+/// The button beside [`UNRECOVERED`] that deletes that sound now.
+pub(crate) const DELETE_UNRECOVERED: &str = "Delete now";
+
+/// Said when other work is started while a finished meeting's sound is
+/// heard again for its transcript. A live meeting is not refused: it puts
+/// the pass off to the next launch.
+pub(crate) const PASS_BUSY: &str = "A meeting is being heard again for a better transcript. Wait \
+                                    for it to finish, or start a live meeting to leave it for \
+                                    next time.";
+
+/// On a meeting's page when hearing its sound again failed: it keeps the
+/// words heard live, and the sound is kept for later launches to try again.
+/// `{date}` is the day the sound becomes due for deletion, written by the
+/// page in the person's own format; it is deleted at the next check after
+/// that moment (one an hour while Macalla runs, and at each launch), never
+/// before.
+pub(crate) const PASS_FAILED: &str = "This meeting could not be heard again for a better \
+                                      transcript, so it keeps the words heard live. Its recording \
+                                      stays on this computer until at least {date}, then it is \
+                                      deleted.";
+
+/// On a meeting's page when the last try at hearing it again failed only
+/// because Macalla could not tell the voices apart, and a later launch will
+/// try again. The meeting keeps its words: those heard live, or, for a
+/// meeting that had no voices, those the failed try heard. `{date}` as for
+/// [`PASS_FAILED`].
+pub(crate) const PASS_SEPARATOR_FAILED: &str = "Macalla could not tell the voices apart when it \
+                                                heard this meeting again, and will try again the \
+                                                next time it opens. Its recording stays on this \
+                                                computer until at least {date}, then it is \
+                                                deleted.";
+
+/// [`PASS_SEPARATOR_FAILED`], when the person keeps meetings' recordings:
+/// its sound has no date to be deleted on.
+pub(crate) const PASS_SEPARATOR_FAILED_KEPT: &str = "Macalla could not tell the voices apart when \
+                                                     it heard this meeting again, and will try \
+                                                     again the next time it opens. Its recording \
+                                                     is kept on this computer until you delete the \
+                                                     meeting for good.";
+
+/// On a meeting's page when its sound has waited since an earlier launch
+/// for the pass that hears it again, and that pass has not run: no engine
+/// was ready, or other work kept it from starting. `{date}` as for
+/// [`PASS_FAILED`].
+pub(crate) const PASS_WAITING: &str = "This meeting has not been heard again for a better \
+                                       transcript yet. Its recording stays on this computer until \
+                                       at least {date}, then it is deleted.";
+
+/// [`PASS_FAILED`], when the person keeps meetings' recordings: its sound
+/// has no date to be deleted on.
+pub(crate) const PASS_FAILED_KEPT: &str = "This meeting could not be heard again for a better \
+                                           transcript, so it keeps the words heard live. Its \
+                                           recording is kept on this computer until you delete the \
+                                           meeting for good.";
+
+/// [`PASS_WAITING`], when the person keeps meetings' recordings.
+pub(crate) const PASS_WAITING_KEPT: &str = "This meeting has not been heard again for a better \
+                                            transcript yet. Its recording is kept on this computer \
+                                            until you delete the meeting for good.";
+
+/// On a meeting's page when its pass is done and the person keeps meetings'
+/// recordings.
+pub(crate) const RECORDING_KEPT: &str =
+    "This meeting's recording is kept on this computer until you delete the meeting for good.";
+
+/// The button beside [`PASS_FAILED`] and [`PASS_WAITING`] that deletes that
+/// recording now.
+pub(crate) const DELETE_PASS_RECORDING: &str = "Delete the recording now";
 
 /// Shown with a held meeting whose last piece was still being heard when
 /// the quit's time ran out: what came before it is all there.
@@ -493,7 +737,27 @@ pub(crate) const DICTATION_DURING_MEETING: &str = "Dictation is off while a live
 #[cfg(test)]
 mod tests {
     use super::*;
-    use macalla_platform::system_audio::Step;
+    use macalla_platform::system_audio::{Step, WasapiStep};
+
+    #[test]
+    fn sentences_shown_on_windows_too_say_this_computer() {
+        for words in [
+            ABOUT,
+            ABOUT_KEPT,
+            KEEP_AUDIO_ABOUT,
+            UNRECOVERED,
+            PASS_FAILED,
+            PASS_SEPARATOR_FAILED,
+            PASS_SEPARATOR_FAILED_KEPT,
+            PASS_WAITING,
+            PASS_FAILED_KEPT,
+            PASS_WAITING_KEPT,
+            RECORDING_KEPT,
+        ] {
+            assert!(words.contains("this computer"), "{words}");
+            assert!(!words.contains("this Mac"), "{words}");
+        }
+    }
 
     /// Every error a live meeting can end early with and keep its words:
     /// the three it names, and the rest a source or an engine can give.
@@ -501,6 +765,7 @@ mod tests {
         vec![
             Error::StreamPanicked("the tap fell over".into()),
             Error::CallAudioFormatChanged,
+            Error::CallAudioDeviceChanged,
             Error::Platform(macalla_platform::Error::DeviceLost("USB Microphone".into())),
             Error::Platform(macalla_platform::Error::Permission {
                 permission: macalla_platform::Permission::Microphone,
@@ -536,6 +801,7 @@ mod tests {
             Error::CallAudioFormatChanged,
             Error::Platform(macalla_platform::Error::DeviceLost("USB Microphone".into())),
             Error::Platform(macalla_platform::Error::Audio("stream error".into())),
+            Error::CallAudioDeviceChanged,
             Error::Core(macalla_core::Error::Stt {
                 engine: "apple-speech",
                 message: String::new(),
@@ -554,6 +820,7 @@ mod tests {
         }
         assert!(said[2].contains("USB Microphone"), "the device is named");
         assert!(said[1].contains("call's sound changed"));
+        assert!(said[4].contains("an output Macalla could not follow"));
     }
 
     #[test]
@@ -582,6 +849,10 @@ mod tests {
             CALL_CHANGED_BEFORE_ANY_WORDS
         );
         assert_eq!(
+            not_kept(&Error::CallAudioDeviceChanged),
+            CALL_DEVICE_CHANGED_BEFORE_ANY_WORDS
+        );
+        assert_eq!(
             not_kept(&Error::CallAudioStart(OpenError::CoreAudio {
                 step: Step::Start,
                 status: -1,
@@ -600,6 +871,11 @@ mod tests {
                 status: -1,
             },
             OpenError::Chain(macalla_core::Error::Audio("resampler".into())),
+            OpenError::Wasapi {
+                step: WasapiStep::Initialize,
+                hresult: 0x8889_0004_u32 as i32,
+            },
+            OpenError::NoRenderDevice,
         ];
         for reason in &reasons {
             assert!(
@@ -629,6 +905,22 @@ mod tests {
             .skip(1)
             .filter_map(|rest| rest.split_once('}').map(|(name, _)| name))
             .collect()
+    }
+
+    #[test]
+    fn a_failed_pass_says_its_date_and_nothing_else_is_left_for_the_page() {
+        assert_eq!(placeholders(PASS_FAILED), ["date"]);
+        assert_eq!(placeholders(PASS_WAITING), ["date"]);
+        assert_eq!(placeholders(PASS_SEPARATOR_FAILED), ["date"]);
+        assert!(placeholders(PASS_SEPARATOR_FAILED_KEPT).is_empty());
+        assert!(placeholders(PASS_BUSY).is_empty());
+        assert!(placeholders(DELETE_PASS_RECORDING).is_empty());
+        for kept in [PASS_FAILED_KEPT, PASS_WAITING_KEPT, RECORDING_KEPT] {
+            assert!(
+                placeholders(kept).is_empty(),
+                "a kept recording has no date: {kept:?}"
+            );
+        }
     }
 
     #[test]
@@ -669,6 +961,7 @@ mod tests {
             EDIT_EMPTY,
             EDIT_STALE,
             EDIT_NO_SUCH_TURN,
+            EDIT_TURN_CHANGED,
             EDIT_HELD_NOT_WRITTEN,
         ] {
             assert!(placeholders(words).is_empty(), "{words:?}");
@@ -703,6 +996,7 @@ mod tests {
             SECOND_ENGINE,
             WENT_WRONG_BEFORE_ANY_WORDS,
             CALL_CHANGED_BEFORE_ANY_WORDS,
+            CALL_DEVICE_CHANGED_BEFORE_ANY_WORDS,
             CALL_WOULD_NOT_START,
             DISCARDED,
             NOTHING_HEARD,
@@ -711,11 +1005,34 @@ mod tests {
             COULD_NOT_START,
             STATE_UNREADABLE,
             HELD_FROM_QUIT,
+            RECOVERED,
+            RECOVERY_BUSY,
+            RECOVERING,
+            UNRECOVERED,
+            PASS_BUSY,
+            PASS_FAILED,
+            PASS_WAITING,
+            PASS_FAILED_KEPT,
+            PASS_WAITING_KEPT,
+            PASS_SEPARATOR_FAILED,
+            PASS_SEPARATOR_FAILED_KEPT,
+            RECORDING_KEPT,
+            ABOUT_KEPT,
+            KEEP_AUDIO_ABOUT,
+            KEEP_AUDIO_OFF_NOTE,
+            EDIT_TURN_CHANGED,
+            recording_stopped(RecordingStopped::DiskFull),
+            recording_stopped(RecordingStopped::Refused),
+            recording_stopped(RecordingStopped::Failed),
+            separation_dropped(SeparationDropped::FellBehind),
+            separation_dropped(SeparationDropped::Failed),
+            separation_dropped(SeparationDropped::FailedBeforeAnyVoice),
             LAST_PART_MISSING,
             LIVE_BUSY,
             MEETING_DURING_DICTATION,
             DICTATION_DURING_MEETING,
             TRANSCRIPT_AND_SUMMARY_GONE_UNLESS_MARKDOWN,
+            SRT_LEAVES_OUT_NOTES,
             SUMMARY_OUT_OF_DATE,
             EDIT_EMPTY,
             EDIT_STALE,
@@ -730,6 +1047,8 @@ mod tests {
             BATCH_COULD_NOT_START,
             BATCH_NONE_SAVED,
             COULD_NOT_SAVE_FILE,
+            PART_NOT_SUMMARISED,
+            PART_REPLY_CUT,
         ];
         let mut seen = std::collections::HashSet::new();
         for sentence in all {

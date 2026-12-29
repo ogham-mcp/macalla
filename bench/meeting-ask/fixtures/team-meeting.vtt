@@ -1,0 +1,57 @@
+WEBVTT
+
+NOTE Invented for a summary evaluation: no real people, no recorded speech.
+
+00:00:01.000 --> 00:00:14.000
+<v Maeve Lynch>Hi all, sorry I am late, the train was a disaster. Shall we start? Quick round of updates first, then two issues, and I want a decision on the customer call.
+
+00:00:14.000 --> 00:00:28.000
+<v Sorcha Neill>Support tickets are down by about a third compared with last month, mostly because the new help pages are working. Though I noticed the help page for exports is out of date.
+
+00:00:28.000 --> 00:00:38.000
+<v Eoin Brady>Nothing big from me. The monthly backup test passed. I was off on Monday so I am still catching up on my inbox.
+
+00:00:38.000 --> 00:00:48.000
+<v Tom Gallagher>Sales are up slightly. Two new schools signed last week, which is nice, and one of them is a big one.
+
+00:00:48.000 --> 00:00:54.000
+<v Maeve Lynch>Good. Lovely to hear. First issue then. Eoin, you flagged the welcome emails.
+
+00:00:54.000 --> 00:01:10.000
+<v Eoin Brady>Yes. About one in ten welcome emails bounces back, and it is all addresses at one big mail provider. I think our sender record is misconfigured. It is a quick fix once I get into the domain settings.
+
+00:01:10.000 --> 00:01:14.000
+<v Maeve Lynch>How quickly can you do it?
+
+00:01:14.000 --> 00:01:18.000
+<v Eoin Brady>I can have it done by Wednesday.
+
+00:01:18.000 --> 00:01:26.000
+<v Maeve Lynch>Great, so Eoin owns the welcome email fix, due Wednesday. Second issue is the invoice export. Tom?
+
+00:01:26.000 --> 00:01:38.000
+<v Tom Gallagher>Two customers reported duplicate lines in their invoice export. The same invoice appearing twice. I do not know yet whether it is the export or the data itself.
+
+00:01:38.000 --> 00:01:47.000
+<v Sorcha Neill>It could be the retry. If the export times out, it runs again and appends to the same file.
+
+00:01:47.000 --> 00:01:55.000
+<v Tom Gallagher>Possible. I will audit the export code and the affected invoices and report back by next Monday.
+
+00:01:55.000 --> 00:02:08.000
+<v Maeve Lynch>Thanks. Now the decision. The weekly customer call is on Thursday, and attendance is poor because it clashes with school assemblies. I propose we move it to Tuesday at ten.
+
+00:02:08.000 --> 00:02:13.000
+<v Sorcha Neill>Tuesday works for the schools I speak to.
+
+00:02:13.000 --> 00:02:18.000
+<v Tom Gallagher>Fine with me. I never liked Thursdays anyway.
+
+00:02:18.000 --> 00:02:25.000
+<v Maeve Lynch>Decided then. The weekly customer call moves to Tuesday at ten, starting next week.
+
+00:02:25.000 --> 00:02:32.000
+<v Sorcha Neill>Somebody has to tell the customers. I can draft a short notice by Friday.
+
+00:02:32.000 --> 00:02:41.000
+<v Maeve Lynch>Perfect, Sorcha drafts the notice by Friday. Anything else? No? Then mind the weather on the way home, everyone.

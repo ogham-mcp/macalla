@@ -1,0 +1,50 @@
+# SPDX-License-Identifier: MIT
+# Scenario two-similar: two Others voices with the same accent (both en_GB).
+# Format is documented in fixtures/meetings/README.md.
+title|Bug triage, two en_GB Others voices at the same rate, frequent turn changes
+speaker|Sam|you|Samantha (English (US))|175
+speaker|Idris|others|Daniel|175
+speaker|Wren|others|Sandy (English (UK))|175
+# voice|<renderer>|<speaker>|<voice>: voices for the qwen3 and phonon renderers
+voice|qwen3|Sam|vivian
+voice|qwen3|Idris|ryan
+voice|qwen3|Wren|aiden
+voice|phonon|Sam|Zoey
+voice|phonon|Idris|Alfie
+voice|phonon|Wren|Edwin
+turn|s01|Idris|start=0.5|Okay, let's go through the open bugs. The first one is the crash when a note has no title.
+turn|s02|Wren|gap=0.3|I can reproduce it. It only happens on the older phones.
+turn|s03|Idris|gap=0.25|Is that a memory problem, or a missing check?
+turn|s04|Wren|gap=0.3|A missing check. The title is empty and the list view assumes it is not.
+turn|s05|Sam|gap=0.35|That sounds like a small fix. Who takes it?
+turn|s06|Idris|gap=0.3|I will take it. It should be done today.
+turn|s07|Wren|gap=0.25|Next is the sync delay. Some people wait a full minute.
+turn|s08|Idris|gap=0.3|I saw that in the logs. The retry timer doubles every time, and it never resets.
+turn|s09|Wren|gap=0.4|So after a few failures it just sits there.
+turn|s10|Idris|gap=0.25|Exactly. We should cap the delay at fifteen seconds.
+turn|s11|Sam|gap=0.3|Fifteen seconds sounds right to me. Can you test it on a slow connection?
+turn|s12|Wren|gap=0.3|Yes. I have a throttled network set up already.
+turn|s13|Idris|gap=0.35|Good. What is third on the list?
+turn|s14|Wren|gap=0.25|The dark mode colours on the settings page. Some text is almost invisible.
+turn|s15|Idris|gap=0.3|That one is a design bug, not a code bug.
+turn|s16|Sam|gap=0.4|I will pass it to design and ask for a fix before Friday.
+turn|s17|Wren|gap=0.3|While you are there, ask about the contrast on the buttons too.
+turn|s18|Idris|gap=0.25|Fair point. They look faded on the dark background.
+turn|s19|Sam|gap=0.3|I will add both to the same request.
+turn|s20|Wren|gap=0.35|The last one is the export button. It does nothing on tablets.
+turn|s21|Idris|gap=0.3|Does it do nothing, or does it fail quietly?
+turn|s22|Wren|gap=0.25|It fails quietly. The log shows a permission error.
+turn|s23|Idris|gap=0.4|Then we need to ask for the permission first and show a message if it is refused.
+turn|s24|Sam|gap=0.3|That fits with how we handle the other permissions. Please follow the same pattern.
+turn|s25|Wren|gap=0.3|I will. I can finish that one tomorrow.
+turn|s26|Idris|gap=0.25|Great. That covers all four bugs. Is there anything else?
+turn|s26b|Wren|gap=0.3|One more. The welcome email links to the wrong page.
+turn|s26c|Idris|gap=0.25|Which page?
+turn|s26d|Wren|gap=0.35|The old pricing page, the one we removed in the spring.
+turn|s26e|Sam|gap=0.3|I can fix that one myself. It is only a link in the template.
+turn|s26f|Idris|gap=0.4|Good. Then that is five bugs, and everyone has one or two.
+turn|s26g|Wren|gap=0.3|I will update the board after this call.
+turn|s26h|Idris|gap=0.25|Thanks, Wren. Does anyone have anything else?
+turn|s26i|Sam|gap=0.3|Nothing from me.
+turn|s26j|Wren|gap=0.25|Nor from me.
+turn|s27|Sam|gap=0.35|Thanks both. I will send the summary after this call.

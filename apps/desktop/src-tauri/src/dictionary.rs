@@ -74,125 +74,6 @@ pub fn info(path: &Path) -> DictionaryInfo {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "macalla-dictionary-test-{name}-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        dir
-    }
-
-    #[test]
-    fn the_first_run_seeds_the_dictionary_and_the_card_can_count_it() {
-        let dir = temp_dir("seed");
-        let path = ensure_in(&dir).unwrap();
-        assert!(path.exists());
-        let info = info(&path);
-        assert!(info.terms > 0, "the seed has terms: {info:?}");
-        assert!(info.path.ends_with(FILE_NAME));
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn an_existing_dictionary_is_never_overwritten() {
-        // The user's own terms outrank the seed, every time.
-        let dir = temp_dir("keep");
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join(FILE_NAME);
-        std::fs::write(&path, "{}").unwrap();
-        let again = ensure_in(&dir).unwrap();
-        assert_eq!(again, path);
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{}");
-        assert_eq!(info(&path).terms, 0);
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn an_export_is_named_by_date_and_never_overwrites() {
-        let dir = temp_dir("export");
-        std::fs::create_dir_all(&dir).unwrap();
-        let first = export_target(&dir, "2026-09-09");
-        assert!(first.ends_with("macalla-dictionary-2026-09-09.json"));
-        std::fs::write(&first, "{}").unwrap();
-        let second = export_target(&dir, "2026-09-09");
-        assert!(second.ends_with("macalla-dictionary-2026-09-09-2.json"));
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn the_compiled_in_seed_parses() {
-        // If the seed file in the repository ever breaks, this is where it
-        // shows, not on someone's first launch.
-        let d = Dictionary::from_json(SEED).expect("the seed parses");
-        assert!(!d.is_empty());
-    }
-
-    #[test]
-    fn correction_offer_offers_a_pair_the_dictionary_does_not_have() {
-        let dir = temp_dir("offer-new");
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join(FILE_NAME);
-        file::write(&path, &TermFile::default()).unwrap();
-
-        let offer = correction_offer(&path, "I met Bob at noon", "I met Bill at noon")
-            .unwrap()
-            .expect("a one-word swap the dictionary does not have yet is offered");
-        assert_eq!(offer.heard, "Bob");
-        assert_eq!(offer.written, "Bill");
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn correction_offer_is_none_for_a_pair_the_dictionary_already_has() {
-        // An existing pair gets no offer -- the check
-        // the core cannot make itself, since it knows nothing of a
-        // dictionary.
-        let dir = temp_dir("offer-existing");
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join(FILE_NAME);
-        let mut term_file = TermFile::default();
-        term_file.add("Bill", &["Bob".to_string()]).unwrap();
-        file::write(&path, &term_file).unwrap();
-
-        let offer = correction_offer(&path, "I met Bob at noon", "I met Bill at noon").unwrap();
-        assert_eq!(offer, None, "the dictionary already has this exact pair");
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn correction_offer_is_none_when_the_dictionary_term_is_only_a_case_fix() {
-        // `TermFile::add` drops a spoken form equal to the written form
-        // ignoring case (`tidy_spoken`), so adding "github" -> "GitHub"
-        // leaves the term with `spoken: []`. Without also checking the
-        // written form itself, `already_has_pair` would say no and this
-        // offer would come back forever.
-        let dir = temp_dir("offer-case-fix");
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join(FILE_NAME);
-        let mut term_file = TermFile::default();
-        term_file.add("GitHub", &["github".to_string()]).unwrap();
-        file::write(&path, &term_file).unwrap();
-        // The seed's own tidy_spoken already dropped "github": confirm the
-        // fixture is exactly the shape that broke this, not something else.
-        assert_eq!(
-            term_file.get("GitHub").unwrap().spoken,
-            Vec::<String>::new()
-        );
-
-        let offer = correction_offer(&path, "use github for this", "use GitHub for this").unwrap();
-        assert_eq!(
-            offer, None,
-            "the dictionary already fixes this exact casing"
-        );
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-}
-
 /// One term as the Dictionary view lists it.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct TermView {
@@ -381,5 +262,124 @@ pub(crate) fn today() -> String {
                 .unwrap_or(0);
             format!("day-{}", secs / 86_400)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "macalla-dictionary-test-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn the_first_run_seeds_the_dictionary_and_the_card_can_count_it() {
+        let dir = temp_dir("seed");
+        let path = ensure_in(&dir).unwrap();
+        assert!(path.exists());
+        let info = info(&path);
+        assert!(info.terms > 0, "the seed has terms: {info:?}");
+        assert!(info.path.ends_with(FILE_NAME));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_existing_dictionary_is_never_overwritten() {
+        // The user's own terms outrank the seed, every time.
+        let dir = temp_dir("keep");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(FILE_NAME);
+        std::fs::write(&path, "{}").unwrap();
+        let again = ensure_in(&dir).unwrap();
+        assert_eq!(again, path);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{}");
+        assert_eq!(info(&path).terms, 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_export_is_named_by_date_and_never_overwrites() {
+        let dir = temp_dir("export");
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = export_target(&dir, "2026-09-09");
+        assert!(first.ends_with("macalla-dictionary-2026-09-09.json"));
+        std::fs::write(&first, "{}").unwrap();
+        let second = export_target(&dir, "2026-09-09");
+        assert!(second.ends_with("macalla-dictionary-2026-09-09-2.json"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_compiled_in_seed_parses() {
+        // If the seed file in the repository ever breaks, this is where it
+        // shows, not on someone's first launch.
+        let d = Dictionary::from_json(SEED).expect("the seed parses");
+        assert!(!d.is_empty());
+    }
+
+    #[test]
+    fn correction_offer_offers_a_pair_the_dictionary_does_not_have() {
+        let dir = temp_dir("offer-new");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(FILE_NAME);
+        file::write(&path, &TermFile::default()).unwrap();
+
+        let offer = correction_offer(&path, "I met Bob at noon", "I met Bill at noon")
+            .unwrap()
+            .expect("a one-word swap the dictionary does not have yet is offered");
+        assert_eq!(offer.heard, "Bob");
+        assert_eq!(offer.written, "Bill");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn correction_offer_is_none_for_a_pair_the_dictionary_already_has() {
+        // An existing pair gets no offer -- the check
+        // the core cannot make itself, since it knows nothing of a
+        // dictionary.
+        let dir = temp_dir("offer-existing");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(FILE_NAME);
+        let mut term_file = TermFile::default();
+        term_file.add("Bill", &["Bob".to_string()]).unwrap();
+        file::write(&path, &term_file).unwrap();
+
+        let offer = correction_offer(&path, "I met Bob at noon", "I met Bill at noon").unwrap();
+        assert_eq!(offer, None, "the dictionary already has this exact pair");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn correction_offer_is_none_when_the_dictionary_term_is_only_a_case_fix() {
+        // `TermFile::add` drops a spoken form equal to the written form
+        // ignoring case (`tidy_spoken`), so adding "github" -> "GitHub"
+        // leaves the term with `spoken: []`. Without also checking the
+        // written form itself, `already_has_pair` would say no and this
+        // offer would come back forever.
+        let dir = temp_dir("offer-case-fix");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(FILE_NAME);
+        let mut term_file = TermFile::default();
+        term_file.add("GitHub", &["github".to_string()]).unwrap();
+        file::write(&path, &term_file).unwrap();
+        // The seed's own tidy_spoken already dropped "github": confirm the
+        // fixture is exactly the shape that broke this, not something else.
+        assert_eq!(
+            term_file.get("GitHub").unwrap().spoken,
+            Vec::<String>::new()
+        );
+
+        let offer = correction_offer(&path, "use github for this", "use GitHub for this").unwrap();
+        assert_eq!(
+            offer, None,
+            "the dictionary already fixes this exact casing"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

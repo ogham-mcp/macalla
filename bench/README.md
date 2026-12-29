@@ -119,3 +119,26 @@ clinical. That is one word fewer than the 0.234 in the "Nemotron 3.5" and
 "Canary 180M Flash and Whisper" sections, whose transcripts were not saved.
 Canary 180M's transcribe.cpp transcript was not saved either, and it is not in
 the model catalogue, so the CLI cannot rerun it.
+
+## Speaker separation
+
+`bench/der.py` scores a diarization result against a reference RTTM: missed
+speech, false alarm, speaker confusion, speakers found against real, and
+missed speaker changes. `bench/test_der.py` tests it (`python3 -I
+bench/test_der.py`). The fabricated meetings it scores against, and how to
+generate them, are in `fixtures/meetings/README.md`.
+
+### Scoring models
+
+```sh
+MODES="offline:default stream:low" ./bench/diarize_scores.sh <diarizer.gguf> [...]
+python3 -I bench/diarize_table.py
+```
+
+Runs transcribe.cpp diarization models over the Others track of every
+fabricated meeting (`fixtures/meetings/`), in every renderer, through the
+`diarize_rttm` example in `crates/macalla-engines`, and scores each
+hypothesis with `bench/der.py`. Output goes to `bench/out/diarization/`
+(git-ignored). `bench/titanet_diarize.py` is the TitaNet-and-clustering
+comparison, run the same way with `TITANET_PYTHON` set. Results are in
+`bench/diarization-results.md`.

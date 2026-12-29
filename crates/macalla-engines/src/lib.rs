@@ -10,6 +10,7 @@
 // about an engine that is not compiled in and get "unavailable" rather than a
 // build error.
 pub mod apple;
+mod gpu;
 pub mod models;
 pub mod registry;
 // Every platform listens with it, so it is not an engine feature.
@@ -17,6 +18,8 @@ pub mod vad;
 // Always compiled so its test runs in every build; only the transcribe.cpp
 // engines lock a native session with it.
 mod session_lock;
+
+pub use gpu::{set_card_trial, set_gpu_allowed, CardTrial, GPU_SWITCHABLE};
 
 #[cfg(feature = "engine-cloud")]
 pub mod cloud;
@@ -32,6 +35,8 @@ pub mod gemini;
 pub mod nemotron;
 #[cfg(feature = "engine-transcribe")]
 pub mod parakeet;
+#[cfg(feature = "engine-transcribe")]
+pub mod separation;
 #[cfg(feature = "engine-transcribe")]
 mod transcribe;
 #[cfg(feature = "engine-transcribe")]

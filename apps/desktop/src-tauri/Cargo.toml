@@ -64,6 +64,16 @@ tauri-plugin-autostart = "2.7"
 # carries on.
 tauri-plugin-single-instance = "2.5"
 
+# Ending the process at once when a quit wait misses its deadline
+# (`src/quit.rs`). Already in the lockfile through other crates.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.189"
+
+# The session's test seams, for this app's tests only (see its
+# `test-support` feature): a dev-dependency, so no release build has them.
+[dev-dependencies]
+macalla-session = { workspace = true, features = ["test-support"] }
+
 # Which engines are compiled in per platform is macalla-session's decision,
 # and this app inherits it. The hotkey is turned on here, as in apps/cli: it
 # needs a desktop, and has a backend on macOS and Windows; Linux has none yet.
@@ -79,7 +89,7 @@ windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_UI_Win
 # windows_runtime.rs). Same version and feature as macalla-engines, so it
 # adds no package and no second build.
 [target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
-transcribe-cpp = { workspace = true, features = ["dynamic-backends"] }
+transcribe-cpp = { workspace = true, features = ["dynamic-backends", "vulkan"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 macalla-platform = { workspace = true, features = ["hotkey"] }

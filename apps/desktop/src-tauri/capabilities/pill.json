@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "pill",
+  "description": "The meeting pill: the core event permissions, for the live meeting's events it listens to, and no other core API, since Rust shows, moves and hides its window; its own words, opening, collapsing and dragging it, keeping My notes during the call, the Meetings page's Finish and its read of the live meeting running, and on Windows the two that pass the shortcut its keys while the open panel has focus",
+  "windows": ["pill"],
+  "permissions": ["core:event:default", "allow-pill-words", "allow-pill-open", "allow-pill-collapse", "allow-pill-drag", "allow-meeting-live-set-notes", "allow-meeting-live-stop", "allow-meeting-running-live", "allow-shortcut-key", "allow-shortcut-focus-lost"]
+}

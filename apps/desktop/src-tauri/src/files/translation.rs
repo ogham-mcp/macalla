@@ -224,8 +224,11 @@ fn copy_name(name: &str, target: &str) -> String {
 
 /// Translate `current` from `source` into `target`, with no Tauri in it: the
 /// copy to keep, or why there is none. The copy has the original's turns,
-/// with only their words translated, and no summary, tidying note or held
-/// note; `current` is never changed.
+/// with only their words translated, and no summary, tidying note, held
+/// note or My notes (they would be untranslated beside a translated
+/// transcript, and translating them would send a translator more of the
+/// person's words than the transcript they asked to translate);
+/// `current` is never changed.
 pub(super) fn run_translation(
     translator: &dyn Translator,
     current: &MeetingView,
@@ -235,6 +238,7 @@ pub(super) fn run_translation(
     stop: &AtomicBool,
 ) -> Result<Copy, Said> {
     let meeting = MeetingTranscript {
+        voices: Vec::new(),
         turns: vtt_turns(current),
         named_speakers: current.named_speakers,
         audio_ms: current.audio_ms,
@@ -248,12 +252,17 @@ pub(super) fn run_translation(
         stop,
     )
     .map_err(|error| said_error(&error, source, target))?;
+    // The copy is a snapshot: its turns are `current`'s as they are now, so
+    // each speaker label, a voice's name or "Speaker n", is what it was when
+    // the translation was made. Naming or merging speakers afterwards, on
+    // the Meetings page, does not reach a copy already made.
     let mut view = current.clone();
     for (turn, translated) in view.turns.iter_mut().zip(translated.meeting.turns) {
         turn.text = translated.text;
     }
     view.name = copy_name(&current.name, target);
     view.tidied = None;
+    view.notes.clear();
     view.summary = None;
     view.summary_by = None;
     view.summary_out_of_date = false;
@@ -680,6 +689,8 @@ mod tests {
 
     fn turn(speaker: &str, start_ms: u64, text: &str) -> TurnView {
         TurnView {
+            can_change_voice: false,
+            voice_label: None,
             speaker: Some(speaker.into()),
             label: Some(speaker.into()),
             start_ms,
@@ -708,12 +719,21 @@ mod tests {
                 decisions: Vec::new(),
                 action_items: Vec::new(),
                 dropped: 0,
+                notes_shortened: false,
                 error: None,
             }]),
             summary_by: Some("Apple Intelligence".into()),
             summary_out_of_date: false,
+            summary_notes_changed: false,
             ended_early: None,
             held: None,
+            cut_short: false,
+            library_id: None,
+            notes: String::new(),
+            live: false,
+            summary_parts: None,
+            voices: Vec::new(),
+            voices_lost: None,
         }
     }
 
@@ -766,6 +786,23 @@ mod tests {
                 "{}",
                 format.extension
             );
+        }
+    }
+
+    /// Notes stay out of a translated copy: they would be untranslated
+    /// beside a translated transcript, and translating them would send more
+    /// of the person's words to a translator than the transcript they asked
+    /// to translate.
+    #[test]
+    fn a_translated_copy_leaves_the_notes_out_in_every_format() {
+        let mut original = summarised_meeting();
+        original.notes = "Ask about budget".into();
+        let copy = translate(&Fake::new(), &original).unwrap();
+        assert_eq!(copy.view.notes, "");
+        for format in FORMATS {
+            let text = (format.render)(&copy.view);
+            assert!(!text.contains("My notes"), "{}", format.extension);
+            assert!(!text.contains("budget"), "{}", format.extension);
         }
     }
 

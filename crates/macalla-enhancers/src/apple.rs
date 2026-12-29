@@ -111,14 +111,24 @@ mod ffi {
             declined_out: *mut bool,
             error_out: *mut *mut c_char,
         ) -> *mut c_char;
+        pub fn macalla_ai_shaped_counts(
+            instructions: *const c_char,
+            text: *const c_char,
+            shape: *const c_char,
+            timeout_ms: u32,
+            counts_out: *mut i32,
+        ) -> bool;
         pub fn macalla_ai_respond_shaped(
             instructions: *const c_char,
             text: *const c_char,
             shape: *const c_char,
             timeout_ms: u32,
+            max_tokens: i32,
             declined_out: *mut bool,
             error_out: *mut *mut c_char,
+            output_tokens_out: *mut i32,
         ) -> *mut c_char;
+        pub fn macalla_ai_reports_reply_tokens() -> bool;
         pub fn macalla_ai_prewarm(instructions: *const c_char);
         pub fn macalla_ai_string_free(p: *mut c_char);
     }
@@ -164,8 +174,9 @@ enum OnDecline {
 /// What the Swift bridge reported for one call, decoupled from FFI and
 /// pointer handling so [`resolve`] -- the decision below -- is testable
 /// without the device. [`respond`] builds this from the real call; a test
-/// builds it directly.
-#[cfg(apple_intelligence)]
+/// builds it directly. Not gated on the feature, so its tests run in every
+/// build.
+#[cfg_attr(not(apple_intelligence), allow(dead_code))]
 enum BridgeOutcome {
     /// The model answered.
     Replied(String),
@@ -175,12 +186,15 @@ enum BridgeOutcome {
     /// The call itself failed, with whatever message the bridge gave, or a
     /// fallback when it gave none.
     Failed(String),
+    /// A shaped reply came back, but stopped at `limit`, the reply limit it
+    /// was given, before the model finished ([`was_cut`]).
+    Cut { limit: u32 },
 }
 
 /// Turns what the bridge reported into this call's result, purely: no FFI,
 /// so a test can drive it with a synthetic [`BridgeOutcome`] instead of the
 /// on-device model.
-#[cfg(apple_intelligence)]
+#[cfg_attr(not(apple_intelligence), allow(dead_code))]
 fn resolve(outcome: BridgeOutcome, text: &str, on_decline: OnDecline) -> Result<String> {
     match outcome {
         BridgeOutcome::Replied(reply) => Ok(reply),
@@ -192,6 +206,10 @@ fn resolve(outcome: BridgeOutcome, text: &str, on_decline: OnDecline) -> Result<
             OnDecline::Fail => Err(failure("Apple Intelligence declined to answer")),
         },
         BridgeOutcome::Failed(message) => Err(failure(message)),
+        BridgeOutcome::Cut { limit } => Err(Error::ReplyCut {
+            backend: BACKEND_ID,
+            limit,
+        }),
     }
 }
 
@@ -252,6 +270,12 @@ unsafe fn outcome_of(
 
 /// One request whose reply is constrained to `shape`, in a fresh session: the
 /// reply's JSON. A decline fails the call, as for [`TextModel::complete`].
+///
+/// On macOS 27 and later the reply is given a limit, [`reply_limit`], from
+/// the room the request leaves in the model's window, counted first by the
+/// model's own tokenizer. A reply that stops at the limit ([`was_cut`]) fails
+/// the call with [`Error::ReplyCut`]: it is the start of an answer, never a
+/// short one. Before macOS 27 no limit is set, as [`reply_limit`] explains.
 #[cfg(apple_intelligence)]
 fn respond_shaped(
     instructions: &str,
@@ -267,23 +291,50 @@ fn respond_shaped(
     let c_shape = CString::new(shape_json(shape).to_string())
         .map_err(|_| failure("the reply shape contains a null byte"))?;
     let timeout_ms = u32::try_from(time_limit.as_millis()).unwrap_or(u32::MAX);
+
+    // SAFETY: no arguments, returns a plain bool.
+    let tells_cut = unsafe { ffi::macalla_ai_reports_reply_tokens() };
+    let mut counts = [0i32; 4];
+    // Counted only where a limit will be set: before macOS 27 there is none.
+    // SAFETY: the three strings outlive the call, and `counts` holds the four
+    // values the bridge writes.
+    let count_ms = u32::try_from(COUNT_TIME_LIMIT.min(time_limit).as_millis()).unwrap_or(u32::MAX);
+    let counted = tells_cut
+        && unsafe {
+            ffi::macalla_ai_shaped_counts(
+                c_instructions.as_ptr(),
+                c_text.as_ptr(),
+                c_shape.as_ptr(),
+                count_ms,
+                counts.as_mut_ptr(),
+            )
+        };
+    let counts = counted.then(|| WindowCounts::from_bridge(counts));
+    let limit = reply_limit(counts, tells_cut);
+    tracing::debug!(?counts, ?limit, "Apple Intelligence reply limit");
+
     let mut declined = false;
     let mut error: *mut std::ffi::c_char = std::ptr::null_mut();
-    // SAFETY: the three strings outlive the call, and `declined` and `error`
-    // are valid out pointers.
+    let mut output_tokens: i32 = -1;
+    // SAFETY: the three strings outlive the call, and every out pointer is
+    // valid for the call.
     let reply = unsafe {
         ffi::macalla_ai_respond_shaped(
             c_instructions.as_ptr(),
             c_text.as_ptr(),
             c_shape.as_ptr(),
             timeout_ms,
+            limit.map_or(0, |limit| i32::try_from(limit).unwrap_or(i32::MAX)),
             &mut declined,
             &mut error,
+            &mut output_tokens,
         )
     };
     // SAFETY: Swift returns heap strings it allocated, or null.
     let outcome = unsafe { outcome_of(reply, declined, error) };
-    resolve(outcome, text, OnDecline::Fail)
+    let output_tokens = u32::try_from(output_tokens).ok();
+    tracing::debug!(?output_tokens, ?limit, "Apple Intelligence reply tokens");
+    resolve(cut_or(outcome, output_tokens, limit), text, OnDecline::Fail)
 }
 
 #[cfg(not(apple_intelligence))]
@@ -309,6 +360,130 @@ fn respond_shaped(
     Err(failure(
         Availability::Unsupported.explain().unwrap_or_default(),
     ))
+}
+
+/// What one shaped request takes of the model's window, by the model's own
+/// tokenizer (`tokenCount`, macOS 26.4 and later), and the window's size
+/// (`contextSize`). The bridge counts; [`reply_limit`] decides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(apple_intelligence), allow(dead_code))]
+struct WindowCounts {
+    window: u32,
+    instructions: u32,
+    schema: u32,
+    prompt: u32,
+}
+
+impl WindowCounts {
+    /// The four values `macalla_ai_shaped_counts` writes, in its order. A
+    /// negative count, which the bridge never writes, is read as 0.
+    #[cfg_attr(not(apple_intelligence), allow(dead_code))]
+    fn from_bridge([window, instructions, schema, prompt]: [i32; 4]) -> Self {
+        let count = |n: i32| u32::try_from(n).unwrap_or(0);
+        Self {
+            window: count(window),
+            instructions: count(instructions),
+            schema: count(schema),
+            prompt: count(prompt),
+        }
+    }
+}
+
+/// How long counting a request's tokens may take before the request goes on
+/// without them, at [`MIN_REPLY_TOKENS`]. Kept short of a summary part's own
+/// limit, so a slow count does not double a part's longest wait. Not
+/// measured.
+#[cfg_attr(not(apple_intelligence), allow(dead_code))]
+const COUNT_TIME_LIMIT: Duration = Duration::from_secs(10);
+
+/// What the window check counts beyond the three `tokenCount`s summed.
+/// Measured on a Mac mini (M1), macOS 27.2.1, on 2026-12-16: a part padded to
+/// a summed count of 4,083 was refused with "Content contains 4097 tokens".
+/// One reading, so [`REPLY_LIMIT_MARGIN_TOKENS`] stands behind it.
+const WINDOW_OVERHEAD_TOKENS: u32 = 14;
+
+/// Kept back from the room a request leaves, so the limit stops a reply
+/// before the window does: the overhead above was read once, and a larger
+/// one on another part would otherwise end that reply in a window error
+/// instead of at its limit. 50 tokens, about 1% of the window, is a chosen
+/// figure, not a measured one; it only shortens a reply whose room is over
+/// [`MIN_REPLY_TOKENS`] by that much.
+const REPLY_LIMIT_MARGIN_TOKENS: u32 = 50;
+
+/// The lowest limit a summary part's reply is ever given, because a good
+/// reply needs it. Measured on a Mac mini (M1), macOS 27.2.1, on 2026-12-16,
+/// on five invented meetings: limits of 1,500 and 1,800 cut a good reply
+/// whose JSON `tokenCount` gave 1,440 tokens, and 2,000 left every reply that
+/// finished whole.
+///
+/// The consequence of the floor: when a request leaves less room than this,
+/// the limit is set above the room, so it does not stop the reply before the
+/// window does. A reply that would run past the room then fails with the
+/// window error ("Content contains … tokens"), as every such reply did before
+/// there was a limit, and not with [`Error::ReplyCut`].
+const MIN_REPLY_TOKENS: u32 = 2_000;
+
+/// The limit for one shaped reply, in the model's own tokens: the window,
+/// less the instructions, the schema and the prompt, less
+/// [`WINDOW_OVERHEAD_TOKENS`] and [`REPLY_LIMIT_MARGIN_TOKENS`], and never
+/// below [`MIN_REPLY_TOKENS`]. With no counts (a count that failed),
+/// [`MIN_REPLY_TOKENS`].
+///
+/// `None`, no limit at all, when the bridge cannot say how many tokens a
+/// reply took (`tells_cut` false: macOS before 27). A reply cut at its
+/// limit comes back as valid JSON that says it is complete, so without that
+/// count a cut reply could not be told from a short one, and would be taken
+/// as the part's answer. Recounting the reply's text with `tokenCount`
+/// (macOS 26.4) cannot stand in: a reply's own tokens were 1.33 to 1.41
+/// times that recount on a Mac mini (M1), macOS 27.2.1, on 2026-12-16, so a
+/// reply cut at 2,000 recounts to about 1,420 to 1,500, the size of a good
+/// reply that finished (1,440). There, a reply that runs on still ends in the
+/// window error, as before there was a limit.
+///
+/// No conversion between units is needed. The limit
+/// (`maximumResponseTokens`) and the window both count the tokens the model
+/// actually reads and writes, and `tokenCount` of the instructions, schema
+/// and prompt is what the window check charges for them, the overhead aside.
+/// The ratio above is only between a reply's real tokens and a recount of its
+/// text, which nothing here does.
+#[cfg_attr(not(apple_intelligence), allow(dead_code))]
+fn reply_limit(counts: Option<WindowCounts>, tells_cut: bool) -> Option<u32> {
+    if !tells_cut {
+        return None;
+    }
+    let Some(counts) = counts else {
+        return Some(MIN_REPLY_TOKENS);
+    };
+    let taken = [
+        counts.instructions,
+        counts.schema,
+        counts.prompt,
+        WINDOW_OVERHEAD_TOKENS,
+        REPLY_LIMIT_MARGIN_TOKENS,
+    ]
+    .into_iter()
+    .fold(0u32, u32::saturating_add);
+    Some(counts.window.saturating_sub(taken).max(MIN_REPLY_TOKENS))
+}
+
+/// Whether a reply given `limit` stopped there rather than finishing: the
+/// model wrote at least `limit` tokens. Never with no limit, or with no
+/// count of the tokens written.
+#[cfg_attr(not(apple_intelligence), allow(dead_code))]
+fn was_cut(output_tokens: Option<u32>, limit: Option<u32>) -> bool {
+    matches!((output_tokens, limit), (Some(written), Some(limit)) if written >= limit)
+}
+
+/// A reply that [`was_cut`] becomes [`BridgeOutcome::Cut`]; any other
+/// outcome is left as it is.
+#[cfg_attr(not(apple_intelligence), allow(dead_code))]
+fn cut_or(outcome: BridgeOutcome, output_tokens: Option<u32>, limit: Option<u32>) -> BridgeOutcome {
+    match (outcome, limit) {
+        (BridgeOutcome::Replied(_), Some(limit)) if was_cut(output_tokens, Some(limit)) => {
+            BridgeOutcome::Cut { limit }
+        }
+        (outcome, _) => outcome,
+    }
 }
 
 /// The provider. Holds no session: FoundationModels needs a fresh one per
@@ -616,6 +791,145 @@ mod tests {
             .unwrap_err();
             assert!(error.to_string().contains("no model loaded"), "{error}");
         }
+    }
+
+    // ---------------------------------------------- reply limit and cut
+    //
+    // Pure, and not gated on the feature, so they run in every build: the
+    // bridge only counts and reports, and these decide.
+
+    fn counts(instructions: u32, schema: u32, prompt: u32) -> Option<WindowCounts> {
+        Some(WindowCounts {
+            window: 4_096,
+            instructions,
+            schema,
+            prompt,
+        })
+    }
+
+    #[test]
+    fn the_limit_is_the_room_the_request_leaves_in_the_window() {
+        // 4,096 - 375 - 398 - 300 - 14 overhead - 50 margin.
+        assert_eq!(reply_limit(counts(375, 398, 300), true), Some(2_959));
+        // A larger window is used as the bridge reports it.
+        let wide = WindowCounts {
+            window: 8_192,
+            instructions: 233,
+            schema: 359,
+            prompt: 1_362,
+        };
+        assert_eq!(
+            reply_limit(Some(wide), true),
+            Some(8_192 - 233 - 359 - 1_362 - 14 - 50)
+        );
+    }
+
+    #[test]
+    fn the_limit_never_falls_below_what_a_good_reply_needs() {
+        // 4,096 - 375 - 398 - 1,362 - 64 = 1,897 of room: the floor wins.
+        assert_eq!(reply_limit(counts(375, 398, 1_362), true), Some(2_000));
+        // Exactly the floor, and one over it.
+        assert_eq!(reply_limit(counts(375, 398, 1_259), true), Some(2_000));
+        assert_eq!(reply_limit(counts(375, 398, 1_258), true), Some(2_001));
+        // A request bigger than the window is not an underflow.
+        assert_eq!(reply_limit(counts(375, 398, 9_000), true), Some(2_000));
+    }
+
+    #[test]
+    fn without_counts_the_limit_is_the_floor() {
+        assert_eq!(reply_limit(None, true), Some(2_000));
+    }
+
+    #[test]
+    fn no_limit_is_set_where_a_cut_cannot_be_told() {
+        assert_eq!(reply_limit(counts(375, 398, 300), false), None);
+        assert_eq!(reply_limit(None, false), None);
+    }
+
+    #[test]
+    fn the_counts_are_read_in_the_bridges_order() {
+        assert_eq!(
+            WindowCounts::from_bridge([4_096, 375, 398, 300]),
+            WindowCounts {
+                window: 4_096,
+                instructions: 375,
+                schema: 398,
+                prompt: 300,
+            }
+        );
+        assert_eq!(WindowCounts::from_bridge([-1, 0, 0, 0]).window, 0);
+    }
+
+    const WHOLE_JSON: &str = r#"{"key_points":[],"decisions":[],"action_items":[]}"#;
+
+    fn shaped(
+        outcome: BridgeOutcome,
+        output_tokens: Option<u32>,
+        limit: Option<u32>,
+    ) -> Result<String> {
+        resolve(
+            cut_or(outcome, output_tokens, limit),
+            "text",
+            OnDecline::Fail,
+        )
+    }
+
+    #[test]
+    fn a_reply_that_reaches_its_limit_is_cut_not_a_short_success() {
+        for output_tokens in [2_000, 2_001] {
+            let error = shaped(
+                BridgeOutcome::Replied(WHOLE_JSON.into()),
+                Some(output_tokens),
+                Some(2_000),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    Error::ReplyCut {
+                        backend: BACKEND_ID,
+                        limit: 2_000
+                    }
+                ),
+                "{error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_good_reply_under_its_limit_is_unchanged() {
+        for output_tokens in [Some(1_915), Some(1_999), None] {
+            assert_eq!(
+                shaped(
+                    BridgeOutcome::Replied(WHOLE_JSON.into()),
+                    output_tokens,
+                    Some(2_000)
+                )
+                .unwrap(),
+                WHOLE_JSON
+            );
+        }
+        // With no limit, nothing is a cut, however long.
+        assert_eq!(
+            shaped(BridgeOutcome::Replied(WHOLE_JSON.into()), Some(3_000), None).unwrap(),
+            WHOLE_JSON
+        );
+    }
+
+    #[test]
+    fn only_a_reply_can_be_cut() {
+        let declined = shaped(BridgeOutcome::Declined, Some(2_000), Some(2_000)).unwrap_err();
+        assert!(
+            declined.to_string().contains("declined to answer"),
+            "{declined}"
+        );
+        let failed = shaped(
+            BridgeOutcome::Failed("Content contains 4099 tokens".into()),
+            Some(2_000),
+            Some(2_000),
+        )
+        .unwrap_err();
+        assert!(matches!(failed, Error::Enhance { .. }), "{failed:?}");
     }
 
     #[cfg(not(apple_intelligence))]

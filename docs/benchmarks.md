@@ -15,8 +15,8 @@ hardware is not a result.
 | Swift | 6.3.3, target `arm64-apple-macosx26.0` |
 | Rust | 1.98.1 |
 
-No x86 machine is available. No x86 figure is claimed anywhere in this
-repository, the README, or on the landing page.
+The reference machine is the Mac above. x86 figures are labelled with the
+Windows PC they were taken on.
 
 ---
 
@@ -1156,8 +1156,8 @@ executable and tested rather than a table that drifts.
 | **Apple SpeechTranscriber** | yes | yes | **no** | yes | **2026-09-08, n=15** |
 | Parakeet TDT v3 | ? | ? | ? | no | **not measured** |
 | Parakeet Realtime EOU | ? | ? | ? | yes | not measured |
-| Whisper large-v3-turbo | ? | ? | ? | no | not measured |
-| Moonshine v2 | ? | ? | ? | no | not measured |
+| Whisper large-v3-turbo | yes | yes | yes | no | 2026-12-23, synthetic fixtures; see "Whisper large-v3-turbo, Whisper medium and Moonshine v2" |
+| Moonshine v2 | yes | yes | yes | no; it streams, but does not keep pace on an M1 | 2026-12-23, synthetic fixtures; same section |
 | Cloud realtime | ? | ? | ? | yes | not measured |
 
 Which resolves to:
@@ -4867,3 +4867,425 @@ exact of 20, the best of the models measured here, at about Mistral Small's
 speed. The first request of a session is slower, because two requests are
 refused before `low` is sent. Voxtral Mini Transcribe 3 also answered on the EU and US
 endpoints with the same transcript.
+
+## Gemma 4 E4B on a local server, M5 Pro and M1 Pro (2026-12-13)
+
+The cleanup fixtures and scoring of "Cloud models for cleanup", with
+`bench/enhance_endpoint.sh` at today's build. Gemma 4 E4B (8B parameters, about
+4B active per token, Apache-2.0) in two builds: Ollama's own `gemma4:e4b`
+(MLX runner, NVFP4, 9.46 GB) and Google's quantisation-aware Q4_0 GGUF
+(`google/gemma-4-E4B-it-qat-q4_0-gguf`, 6.15 GB as Ollama stores it). Each ran
+on two machines: a Mac mini with an M5 Pro and 24 GB (Ollama 0.40.21), reached
+from the laptop over the network, and the M1 Pro laptop with 16 GB itself
+(Ollama 0.40.17). One model loaded at a time.
+
+| Model | Machine | Exact of 20, two runs | p50 | p95 | First request, with the load | Rejected by the guard |
+|---|---|---:|---:|---:|---:|---:|
+| gemma4:e4b (MLX, NVFP4) | M5 Pro | 17, 17 | 121, 94 ms | 155, 135 ms | 3.8 s | 1, 1 |
+| Gemma 4 E4B QAT Q4_0 GGUF | M5 Pro | 17, 17 | 257, 278 ms | 312, 355 ms | 1.9 s | 1, 1 |
+| gemma4:e4b (MLX, NVFP4) | M1 Pro | 17, 17 | 343, 250 ms | 484, 337 ms | 8.5 s | 1, 1 |
+| Gemma 4 E4B QAT Q4_0 GGUF | M1 Pro | 17, 17 | 391, 401 ms | 514, 497 ms | 6.7 s | 1, 1 |
+
+- **Gemma 4 E4B matched Mistral Small** (17 and 18 on 2026-12-11) and beat
+  every local Ministral 3 size measured that day (14b 13, 8b 12, 3b 7).
+- **The two builds gave the same replies**, run to run and build to build in
+  score: both missed fixtures 13, 19 and 20.
+- **MLX was the faster build on both machines.** On the M1 Pro, a short cleanup
+  still answered in under half a second once the model was loaded.
+- The M5 times include the network; the M1 times do not.
+
+### Smaller models, and meeting summaries (2026-12-13)
+
+The same cleanup run for smaller models, on the M5 Pro only, and a summary
+test for every model. Summaries used `macalla summarise --endpoint … --json`
+on `fixtures/long-meeting.vtt` (37 turns, two speakers, invented, with an
+answer key of 10 key points, 9 decisions and 11 action items), twice, and once
+on a timing file made by repeating that meeting eight times (about 78 minutes
+of meeting time, 9,481 words). The timing file repeats content, so its kept
+counts say nothing about quality. "Kept" means passed the quote check; the
+first meeting time includes loading the model.
+
+| Model (as stored by Ollama) | Machine | Cleanup exact of 20, two runs | Cleanup p50 | Meeting: kept (points, decisions, actions) | Dropped | Meeting time, load then warm | Timing file |
+|---|---|---:|---:|---|---:|---|---|
+| Gemma 4 E4B QAT Q4_0 GGUF (6.15 GB) | M5 Pro | 17, 17 | 257, 278 ms | 5, 5, 8 | 0 | 9.5 s, 6.7 s | 52 s, 127 kept, 2 dropped |
+| Gemma 4 E4B QAT Q4_0 GGUF | M1 Pro | 17, 17 | 391, 401 ms | 5, 5, 8 | 0 | 19.5 s, 11.2 s | 90 s, 127 kept, 2 dropped |
+| gemma4:e4b (MLX, NVFP4, 9.46 GB) | M5 Pro | 17, 17 | 121, 94 ms | 0, 0, 9 | 9 | 7.0 s, 2.4 s | 23 s, 107 kept, 31 dropped |
+| gemma4:e4b (MLX, NVFP4) | M1 Pro | 17, 17 | 343, 250 ms | 5, 3, 7 then 0, 0, 9 | 0 then 9 | 15.8 s, 6.0 s | 89 s, 105 kept, 32 dropped |
+| Qwen 3.5 4B Q4_K_M GGUF (3.41 GB) | M5 Pro | 16, 16 | 291, 323 ms | 4, 5, 7 | 2 | 9.7 s, 6.8 s | 62 s, 127 kept, 16 dropped |
+| Gemma 4 E2B QAT Q4_0 GGUF (4.34 GB) | M5 Pro | 15, 15 | 144, 170 ms | 5, 5, 7 | 1 | 3.9 s, 4.2 s | 36 s, 102 kept, 21 dropped |
+| granite4.1:3b (2.1 GB) | M5 Pro | 17, 17 | 200, 203 ms | 0, 0, 0 | 20 | 5.2 s, 4.7 s | 35 s, 35 kept, 125 dropped |
+| granite4.2:3b (2.2 GB) | M5 Pro | 11, 11 | 218, 223 ms | 0, 0, 5 | 17 | 7.4 s, 6.8 s | 49 s, 21 kept, 161 dropped |
+| Qwen 3.5 2B Q4_K_M GGUF (1.95 GB) | M5 Pro | 12, 12 | 136, 136 ms | 0, 0, 0 | 24 | 3.9 s, 3.6 s | nothing kept, one part failed |
+| ministral-3:14b (9.1 GB) | M5 Pro | 13, 13 (2026-12-11) | 530, 524 ms | 1, 0, 7 | 15 | 18.8 s, 12.7 s | not run |
+
+- **The GGUF builds of Gemma 4 E4B quoted every item**, in both runs and on
+  both machines. The MLX build wrote most lines with no quote, which the check
+  drops; whether Ollama's MLX runner ignores the requested reply shape was not
+  examined.
+- **Only Gemma 4 E4B, Qwen 3.5 4B and Gemma 4 E2B kept their quotes on the
+  meeting.** Granite 4.1 3B scored 17 on cleanup but its summary lines carried
+  no quote (15) or one not in the transcript (5). Qwen 3.5 2B quoted nothing.
+- **Granite 4.2 3B thinks unless told not to.** With `reasoning_effort: "none"`,
+  which Macalla sends, Ollama returned no reasoning and the reply opened with a
+  preamble ("Sure! Here's a tidier version…"); without it, 352 characters of
+  reasoning and a plain reply. Its scores here are with thinking off.
+- **Against the answer key**, Gemma 4 E4B's 5 key points, 5 decisions and 8
+  action items each named the right owner and quoted the transcript; it missed
+  the rest rather than inventing any.
+- Times on the M5 include the network; the M1 times do not. Single machines,
+  one invented meeting: a real meeting with more speakers could rank these
+  differently.
+
+## Whisper large-v3-turbo, Whisper medium and Moonshine v2 (2026-12-23)
+
+Two questions. Is Whisper large-v3-turbo as good as the multilingual Whisper
+medium, so that it could take medium's place? And does Moonshine v2, offered
+by transcribe.cpp as `moonshine_streaming`, fit as a small option for
+low-end machines? Measured on a Mac mini, Apple M1, 16 GB, macOS 27.3, with
+`transcribe-cpp` 0.6.0, the version the workspace builds.
+
+### Method
+
+A small Rust program loaded one model per process through the published
+`transcribe-cpp` crate and ran under `/usr/bin/time -l`, one process at a
+time. Each process loaded the model once and transcribed its file twice; the
+second run is reported and the first is given beside it. Every model got one
+untimed run on `control-harvard` first, to warm the page cache and compile
+the Metal kernels. Times are for the transcription call alone, not process
+start or load. Release build, Metal unless a row says CPU. Whisper was told
+the language (`en`). No prompt and no vocabulary unless a table says so.
+
+The fixtures are the synthetic `say` readings used above, converted to 16 kHz
+float with `afconvert` rather than Macalla's own reader: `control-harvard`
+(25.0 s), `tech-terms` (11.3 s), `tech-terms-2` (10.1 s), `clinical` (32.4
+s), and the 2.5 minute reading `long/short.aiff` (148.2 s, reference
+`short.txt`). Word error rate is `bench/engine-wer.py`'s own scoring against
+`bench/wer-input.json`, and for `tech-terms-2` against the expected text in
+`fixtures/transcripts/tech-terms-2.json`. Recall is the share of reference
+words the alignment matched. Terms are counted as in the earlier sections:
+fifteen technical across the two technical fixtures, fifteen clinical.
+
+The method reproduces September's figures. Whisper medium scored 0.000,
+0.133, 0.190 and 0.219 on the four fixtures and medium.en 0.000, 0.067, 0.190
+and 0.234, as in "Canary 180M Flash and Whisper, the small models", with the
+same term counts, 9 and 11 for medium and 8 and 11 for medium.en.
+
+Before each process the run waited until no CI job and no cargo were running
+and the one-minute load average was under 2.5. The load average before each
+run was 0.9 to 2.5; for turbo 1.9 to 2.1, for medium 1.5 to 1.8, for
+medium.en 1.3 to 1.5.
+
+Every model gave the same text on both runs in a process, so the second run
+says nothing new about accuracy. One run per fixture is one sample: a
+difference of one word is noise.
+
+The files, all handy-computer's transcribe.cpp conversions at Q8_0, sizes and
+SHA-256 checked against the Hugging Face listing:
+
+| File | Bytes | SHA-256 | Licence, from the upstream card |
+|---|---:|---|---|
+| `whisper-large-v3-turbo-Q8_0.gguf` | 886,381,728 | `257aa7ec…f8190220` | MIT, OpenAI |
+| `whisper-medium-Q8_0.gguf` | 831,538,144 | `09e6a65e…d9a82adf` | as in `MODELS.md` |
+| `whisper-medium.en-Q8_0.gguf` | 831,460,928 | `03d7257f…d1b64c49` | as in `MODELS.md` |
+| `moonshine-streaming-medium-Q8_0.gguf` | 295,793,568 | `f7c95642…5f75299e` | MIT, Useful Sensors (Moonshine AI) |
+| `moonshine-streaming-small-Q8_0.gguf` | 198,506,848 | `d03670f6…41713dfc` | MIT, Useful Sensors (Moonshine AI) |
+| `moonshine-streaming-tiny-Q8_0.gguf` | 50,462,816 | `930e4622…383a869e` | MIT, Useful Sensors (Moonshine AI) |
+
+All three Moonshine streaming sizes are English only.
+
+### Whisper large-v3-turbo against Whisper medium
+
+| Fixture | turbo | medium | medium.en |
+|---|---:|---:|---:|
+| control-harvard | 0.000 | 0.000 | 0.000 |
+| tech-terms | 0.067 | 0.133 | 0.067 |
+| tech-terms-2 | 0.286 | 0.190 | 0.190 |
+| clinical | 0.172 | 0.219 | 0.234 |
+| 2.5 min, one call | 0.028 | 0.041 | 0.049 |
+| Words out on the 2.5 min file, of 388 | 387 | 385 | 389 |
+| Recall on the 2.5 min file | 0.972 | 0.961 | 0.956 |
+| Terms written exactly, technical and clinical, of 15 | 10, 11 | 9, 11 | 8, 11 |
+
+Counted in both directions, against the reference, turbo against medium:
+
+| Fixture | Words turbo got right and medium did not | Words medium got right and turbo did not | Insertions, turbo and medium |
+|---|---|---|---|
+| control-harvard | none | none | 0, 0 |
+| tech-terms | `terragrunt` | none | 1, 2 |
+| tech-terms-2 | none | `tailscale` (turbo wrote "tail scale") | 2, 1 |
+| clinical | `milligrams`, `continue`, `levothyroxine`, `omeprazole` | `rosuvastatin` (turbo wrote "rosavastatin") | 3, 3 |
+| 2.5 min | `2026`, `v2`, `may`, `be`, `reading` | `aloud` | 0, 1 |
+| **All five** | **11 words** | **2 words** | **6, 7** |
+
+Against medium.en the count is 12 words to turbo and 2 to medium.en, with 6
+and 7 insertions.
+
+Every model completed the 2.5 minute file in one call, with nothing truncated.
+
+Cost, second run, Metal:
+
+| | turbo | medium | medium.en |
+|---|---:|---:|---:|
+| 25 s fixture, compute (first run) | 2,583 ms (2,560) | 2,875 ms (2,939) | 2,911 ms (2,962) |
+| 32 s clinical, compute | 4,577 ms | 4,233 ms | 4,153 ms |
+| 10–11 s technical fixtures, compute | 2,041–2,050 ms | 1,755–1,808 ms | 1,741–1,789 ms |
+| 2.5 min file, one call | 14,434 ms | 14,882 ms | 15,074 ms |
+| Peak footprint, short fixtures | 124–128 MiB | 268–273 MiB | 269–272 MiB |
+| Peak footprint, 2.5 min file | 155 MiB | 296 MiB | 296 MiB |
+| Maximum resident set, short fixtures | 165–169 MiB | 309–314 MiB | 310–313 MiB |
+| Mapped weight file | 845 MiB | 793 MiB | 793 MiB |
+
+Turbo is no faster than medium on Metal: quicker on the 25 s and 2.5 minute
+files, slower on the short and clinical ones, all within about 15 per cent.
+Its footprint is half medium's. Its decoder has 4 layers to medium's 24
+(OpenAI's model configs), which is the likely reason; it was not traced. The mapped file is 52
+MiB larger, and while the model runs those pages are in memory as file cache,
+as "Memory after transcribe.cpp 0.4.1 maps the weights" explains. Counting
+both, turbo touches about 1.0 GB and medium about 1.1 GB, both well inside
+the 2.5 GB budget.
+
+On the CPU alone (`Backend::Cpu`, second run, 25 s fixture), turbo took 6,610
+ms and medium 6,694 ms, with the same text from turbo as on Metal and one
+clinical word changed for medium (0.234). Their peak footprints were 185–187
+MiB and 314–316 MiB.
+
+Both models report 100 and 99 languages, language detection, an initial
+prompt, and no streaming (`supports_streaming` false), so turbo would be a
+batch engine cut by the VAD, as medium is. Neither was run through `macalla
+transcribe` at first: the CLI picks an engine by its catalogue id, and turbo
+had no catalogue entry then. Once it had one, the same file, copied into a
+models folder of its own named by `MACALLA_MODELS_DIR`, went through a release
+build of `macalla --engine whisper-large-v3-turbo transcribe --raw` on
+`control-harvard.aiff`, twice, on the same Mac (2026-12-23). Both runs wrote
+the ten Harvard sentences exactly as the reference has them, and the model
+loaded on Metal in 52 to 56 ms. Two runs, wall-clock only, process start
+included: the whole command took 10.9 s the first time, which includes the
+Metal kernels' first compile, and 2.8 s the second.
+
+### Whisper with the vocabulary as its prompt
+
+The thirty terms the fixtures test, sent two ways: as a bare comma-separated
+list, as in "Canary 180M Flash and Whisper, the small models", and in the form
+Macalla sends, "Words that may come up: …." with the same terms.
+
+| Fixture | turbo, bare list | medium, bare list | turbo, Macalla's form | medium, Macalla's form |
+|---|---:|---:|---:|---:|
+| control-harvard | 0.000 | 0.000 | 0.000 | 0.000 |
+| tech-terms | 0.000 | 0.000 | 0.000 | 0.000 |
+| tech-terms-2 | 0.000 | 0.000 | 0.000 | 0.000 |
+| clinical | 0.172 | **0.891** | 0.172 | 0.188 |
+| Terms, technical and clinical, of 15 | 14, 14 | 15, 4 | 14, 14 | 15, 13 |
+
+With the bare list, medium looped on the clinical fixture: it returned 13
+words, "amoxicillin, amlodipine, myalgia, amlodipine, myalgia, myalgia, …",
+on both runs, with no error and the truncation flag unset. In September, on
+an earlier transcribe.cpp, a list of the same thirty terms gave 0.203. Macalla's own prompt form did
+not loop on either model. The repetition is one fixture and one prompt.
+Turbo missed one technical term with either prompt, writing `Tailscale` in
+lower case, and with the bare list it left the full stop off both technical
+fixtures, the prompt's style copied as described in "Whisper as an engine:
+the dictionary as its prompt".
+
+### Moonshine v2
+
+transcribe.cpp loads these files as architecture `moonshine_streaming`. Each
+reports streaming support, English only, no initial prompt and no vocabulary,
+and a longest one-shot input of 81,920 ms.
+
+| Fixture | Moonshine medium | Moonshine small | Moonshine tiny |
+|---|---:|---:|---:|
+| control-harvard | 0.013 | 0.013 | 0.062 |
+| tech-terms | 0.233 | 0.200 | 0.133 |
+| tech-terms-2 | 0.238 | 0.238 | 0.619 |
+| clinical | 0.266 | 0.312 | 0.516 |
+| Terms, technical and clinical, of 15 | 8, 10 | 9, 10 | 7, 3 |
+
+Metal and CPU gave the same scores, though medium's clinical text differed by
+one word between them.
+
+No Moonshine size beat Whisper medium on any fixture, and each was worse than
+turbo on at least three of the four. Tiny dropped 17 of 64 clinical words. On the clinical reading
+medium opened its text with "1." and wrote "Continually, both thyroxine" for
+"Continue levothyroxine", the error Apple made in "A second domain, and a
+control".
+
+| | Moonshine medium | Moonshine small | Moonshine tiny |
+|---|---:|---:|---:|
+| 25 s fixture, compute, Metal (first run) | 4,098 ms (4,156) | 2,721 ms (2,733) | 1,165 ms (1,139) |
+| 25 s fixture, compute, CPU (first run) | 2,316 ms (2,386) | 1,955 ms (1,983) | 428 ms (432) |
+| Peak footprint, short fixtures, Metal | 424–624 MiB | 279–395 MiB | 156–224 MiB |
+| Peak footprint, short fixtures, CPU | 444–601 MiB | 295–395 MiB | 161–211 MiB |
+| Mapped weight file | 282 MiB | 189 MiB | 48 MiB |
+
+Moonshine runs faster on this Mac's CPU than on its GPU. Its footprint
+depends on the clip, 424 MiB for medium on 10 s and 624 MiB on 25 s, five
+times turbo's on the same clip. Counting the mapped file, medium touches about 0.9 GB,
+as much as turbo, and small about 0.6 GB. For comparison, the catalogue's
+light English option, Whisper small.en, measured in the same session: 0.000,
+0.200, 0.286 and 0.250 on the four fixtures, 1,371 ms on Metal and 2,241 ms on
+the CPU for the 25 s fixture, 151–152 MiB peak footprint on Metal, a 257 MiB
+mapped file, and the 2.5 minute file in one call at 0.054.
+
+**The 2.5 minute file.** One call was refused at once with "input audio too
+long for model context", since 148 s is over the 81.9 s limit. As one stream,
+with partial decodes throttled so that only the final decode ran
+(`min_decode_interval_ms` 1,000,000), every size returned without an error but
+lost most of the reading:
+
+| | Words out, of 388 | WER | Recall | Wall time | Peak footprint |
+|---|---:|---:|---:|---:|---:|
+| Moonshine medium | 97 | 0.781 | 0.222 | 61.1 s | 1,598 MiB |
+| Moonshine small | 93 | 0.773 | 0.227 | 59.4 s | 898 MiB |
+| Moonshine tiny | 34 | 0.943 | 0.057 | 11.7 s | 428 MiB |
+
+This is the same silent truncation Canary 180M showed. In Macalla the VAD
+would cut a file at 30 s at most, so this result says what the model does
+with long input, not what `macalla transcribe` would do.
+
+**Streaming.** A stream fed 100 ms at a time does yield partial text: the
+first text came after 500 ms of audio on every fixture and size. The streamed
+final text was the same as the one-shot text on all three fixtures streamed.
+It does not keep pace on this Mac. transcribe.cpp re-decodes the whole
+utterance from its start every 240 ms of audio by default, so each decode
+costs more than the last:
+
+| Stream, Metal | Moonshine medium | Moonshine small | Moonshine tiny |
+|---|---:|---:|---:|
+| `tech-terms-2` (10.1 s), at real time: first text | 514 ms | 480 ms | 435 ms |
+| `tech-terms-2`, at real time: final text after the audio ends | 8.3 s | 4.2 s | 1.7 s |
+| `control-harvard` (25.0 s), as fast as it would take it | 140.5 s | 90.6 s | 47.8 s |
+| `control-harvard`, at real time, decodes at most once a second: final text after the audio ends | 31.3 s | 16.4 s | 1.5 s |
+| Slowest single 100 ms feed, `control-harvard` | 3,702 ms | 2,209 ms | 1,080 ms |
+| Peak footprint, `control-harvard` stream | 782 MiB | 465 MiB | 213 MiB |
+
+On the CPU, medium's stream of `tech-terms-2` took 23.0 s, slower than on
+Metal. Only tiny comes close to real time, and tiny is the least accurate
+model measured here.
+
+**Text habits**, for the decision matrix. Turbo and every Moonshine size
+punctuated and capitalised. Turbo and Moonshine medium and small wrote the
+fillers in the clinical reading ("Um", "Uh"); tiny wrote them as "I'm". Both
+families wrote numbers as digits, "500 milligrams" and "500 mg". This is the synthetic voice; neither was run against a person.
+
+### Other languages, on new clips
+
+The four clips from September, in German, French, Spanish and Italian, were
+not kept, so these are new synthetic clips written and recorded on
+2026-12-23. They are not September's set, and the figures here do not compare
+with the September scores. Each is 47 to 51 words of everyday prose with a few
+numbers, names and accented words, read by `say` with Anna (German), Thomas
+(French), Mónica (Spanish) and Alice (Italian), 13 to 18 s long. The texts
+are in `bench/multilingual-2026-12-23.json`. A fifth clip is a Polish
+recording kept from a diacritics check in September (Zosia, 12 s, 30 words).
+
+Both models went through a release build of `macalla --debug --engine <id>
+--language <tag> --dictionary <empty> transcribe --raw <clip>`. Each model
+had its own folder of model files, named by `MACALLA_MODELS_DIR`, and the
+engine's log named the model that loaded each time, on Metal. The language
+was `de-DE`, `fr-FR`, `es-ES` and `it-IT`, which Whisper is given as `de`,
+`fr`, `es` and `it`, and `pl` for Polish, as in September. The dictionary was
+empty, so neither model had a prompt. Each clip ran twice in separate
+processes. The second run is reported, and both runs gave the same text on
+every clip. Before each run, no CI job and no cargo was running, and the
+one-minute load average was 1.4 to 1.7. Scoring is `bench/engine-wer.py`'s
+alignment, with letters beyond a–z counted as letters. Digits and number
+words are not matched against each other, so "drei" for "3" counts as an
+error. Compute is the engine's own timing of the transcription call, from
+the `--debug` log.
+
+| Clip | Words | turbo WER (S, D, I) | medium WER (S, D, I) | turbo compute | medium compute |
+|---|---:|---:|---:|---:|---:|
+| German | 47 | 0.064 (1, 1, 1) | 0.064 (1, 1, 1) | 2,334 ms | 2,549 ms |
+| French | 51 | 0.059 (3, 0, 0) | 0.059 (3, 0, 0) | 2,483 ms | 2,804 ms |
+| Spanish | 49 | 0.020 (1, 0, 0) | 0.020 (1, 0, 0) | 2,388 ms | 2,634 ms |
+| Italian | 48 | 0.000 (0, 0, 0) | 0.042 (2, 0, 0) | 2,507 ms | 2,876 ms |
+| Polish | 30 | 0.067 (2, 0, 0) | 0.200 (4, 1, 1) | 2,329 ms | 2,460 ms |
+
+The errors are mostly about how numbers are written:
+
+- **German.** Both models wrote the same text: "um 7.15 Uhr" for "um 7 Uhr
+  15" and "drei" for "3". The rest was word for word, with every umlaut and ß.
+- **French.** Both wrote "2" for "deux" and "pêche" for "pêches", which
+  sound the same. Turbo wrote "oeufs" without the ligature, and medium wrote
+  "œufs" but shortened "kilos" to "kg".
+- **Spanish.** Both wrote the same text, with "cuatro" for "4" as the only
+  difference.
+- **Italian.** Turbo was word for word. Medium wrote "6 km" for "6 chilometri"
+  and "è incontrato" for "ha incontrato", which is a real error.
+- **Polish.** Turbo wrote "Zarzuć gęślu jaźń" for "Zażółć gęślą jaźń" and got
+  "pełną źdźbeł" right. Medium wrote "Zarzuć Gęślujaźń" and "pełność B.U.".
+  It is the same text medium gave in the September check, so the method
+  reproduces it there. Both models turned the first full stop into a comma,
+  and neither wrote the question mark.
+
+Every other diacritic in the references came back on both models. Turbo was 5
+to 13 per cent faster on every clip. It was level with medium on German,
+French and Spanish, and better on Italian and Polish. That is one synthetic
+voice per language and one sample each: 9 errors for turbo and 15 for
+medium in 225 words.
+
+### Reading
+
+**Turbo against medium.** On these fixtures turbo is as good as Whisper medium
+or better: level on the control, better on `tech-terms`, clinical and the 2.5
+minute file, and worse on `tech-terms-2` by two words. Counted against the
+reference, it got 11 words right that medium missed and missed 2 that medium
+got. It costs about the same compute and half the footprint, and the download
+is 55 MB larger. That supports turbo replacing medium, but it is a modest
+verdict: five synthetic recordings of one voice, one run each, and a margin
+of 8 errors in 583 reference words (30 for turbo, 38 for medium). The
+multilingual medium was the catalogue's option for languages Parakeet lacks.
+On five new synthetic clips in other languages, turbo was level with medium on German, French and Spanish and
+better on Italian and Polish ("Other languages, on new clips").
+
+**Moonshine against the budget.** Every size fits the 2.5 GB budget, at most
+about 0.9 GB counting the mapped file and 1.6 GB on a whole long file. It
+does not earn the small slot, for three measured reasons. Moonshine medium is
+less accurate than Whisper small.en on three of the four fixtures and small on
+two, better than it only on `tech-terms-2` (0.238 against 0.286), and tiny is
+much worse. Its streaming,
+the reason to take it, falls further behind the longer someone speaks, on Metal
+and on the CPU. And Moonshine medium and small touch more memory than small.en, about 0.9 and
+0.6 GB against 0.4 GB counting the mapped files; only tiny touches less. small.en, already in the catalogue, is the light option these figures
+support. The verdict is firm on streaming and memory, and weaker on
+accuracy, where the clinical gap is two to four words.
+
+## Speech models on a Windows graphics card (2026-12-28)
+
+A reference for what Vulkan does on an old card.
+
+Setup: Windows 10 Pro, AMD Ryzen 5 1600, AMD Radeon RX 590 (Vulkan), a
+release-candidate build of Macalla, dictations of 2 to 9 s spoken in the app.
+Each figure is the speech-to-text time divided by the length of speech, read
+from History. Lower is faster.
+
+| Model | Processor | Graphics card, first dictation after load | Graphics card, after that |
+|---|---|---|---|
+| Parakeet TDT 0.6B v3 | 0.17 to 0.21 (3 dictations) | 0.34 (1.04 s for 3.1 s) | 0.08 (0.25 s for 3.1 s) |
+| Cohere Transcribe 2 Nano | 0.08 to 0.14 (5 dictations) | 0.57 (2.80 s for 4.9 s) | 0.09 (0.23 s for 2.7 s) |
+
+Once warm, Parakeet was 2 to 2.6 times faster on the card. Cohere Transcribe 2
+Nano was no faster.
+
+One PC, one card, a handful of dictations. Nothing is claimed for other cards.
+
+## Speaker separation, one second of sound at a time (2026-12-14)
+
+How long Nemotron 3 Diarization takes on each second of sound fed to it, as a
+live meeting feeds it.
+
+| Machine | Time per one-second piece |
+|---|---|
+| Apple M1, Mac mini, 16 GB | 101 ms mean, 202 ms worst (0.10 of real time) |
+| Apple M1 Pro | settled near 70 ms |
+| AMD Ryzen 5 1600 | settled near 1550 ms, which cannot keep up with a call |
+
+The first row is from the speaker separation test on the sample meetings; see
+`bench/diarization-results.md`. The other two are over five minutes of sound,
+from the runs that set the limit for live labels.
+
+Before a live meeting, Macalla times the model on a three-second clip. The limit
+is 0.06 seconds of work for each second of sound. On the clip an Apple M1 took
+0.026 to 0.028 and the Ryzen 0.125. These are lower than over a long meeting,
+because the time for each second of sound rises over about the first 30 seconds
+and then stays level.

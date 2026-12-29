@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! Wording shared between the Microphone settings card
-//! (`commands::microphones`, drawn on by `apps/desktop/src/App.tsx`'s
+//! (`commands::microphones`, drawn on by `apps/desktop/src/pages/DictationPage.tsx`'s
 //! `MicrophoneCard`) and the tray's Microphone submenu (`tray.rs`'s
 //! `microphone_menu_items`): the app's wording rule, one entry per row, so
 //! the two surfaces can never say the same row differently. A device name

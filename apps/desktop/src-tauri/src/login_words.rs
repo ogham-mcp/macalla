@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT
 //! Wording for the General settings card (`login.rs`'s
-//! `launch_at_login`, drawn by `apps/desktop/src/App.tsx`'s `GeneralCard`):
+//! `launch_at_login`, drawn by `apps/desktop/src/pages/GeneralPage.tsx`'s `GeneralCard`):
 //! the app's wording rule, one entry per sentence or label.
 
 /// The card's heading.
-pub(crate) const HEADING: &str = "General";
+pub(crate) const HEADING: &str = "When you log in";
 
 /// The card's one plain sentence.
 pub(crate) const ABOUT: &str = "How Macalla starts.";

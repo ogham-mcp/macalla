@@ -1,0 +1,72 @@
+/* SPDX-License-Identifier: MIT */
+
+/* Dev only: the preview's fake desk, for judging where the pill sits beside
+   the dictation overlay. Imported by pillPreview.ts alone. */
+
+/* ---- The desk: a fake 1440 by 900 screen, drawn whole and scaled. ---- */
+.desk-frame {
+  overflow: hidden;
+  border-radius: 6px;
+}
+
+.desk {
+  position: relative;
+  transform-origin: 0 0;
+  background: linear-gradient(135deg, #5b7c99, #8aa5a0 55%, #b9a98f);
+  overflow: hidden;
+}
+
+.desk-menubar {
+  position: absolute;
+  inset: 0 0 auto 0;
+  height: 28px;
+  background: rgba(255, 255, 255, 0.35);
+}
+
+/* The call, or whatever the person is working in. */
+.desk-window {
+  position: absolute;
+  left: 140px;
+  top: 90px;
+  width: 920px;
+  height: 640px;
+  border-radius: 10px;
+  background: #fafafa;
+  box-shadow: 0 10px 40px rgba(0, 0, 0, 0.3);
+}
+
+/* On the right edge, a margin in from it and a third of the way down. */
+.desk-pill {
+  position: absolute;
+  right: 12px;
+  top: 180px;
+}
+
+/* Where the overlay sits: 360 by 96, bottom-centre, above the dock's room. */
+.desk-overlay {
+  position: absolute;
+  left: 50%;
+  bottom: 48px;
+  width: 360px;
+  transform: translateX(-50%);
+}
+
+.lookalike {
+  border-radius: 12px;
+  background: var(--overlay-bg);
+  color: var(--overlay-text);
+  font-size: 13px;
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.35);
+}
+
+.lookalike-wave {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.lookalike-wave span {
+  flex: 1 1 0;
+  border-radius: 1px;
+  background: var(--overlay-wave);
+}

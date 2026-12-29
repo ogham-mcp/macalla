@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-meeting-pass-failed"
+description = "Enables the meeting_pass_failed command without any pre-configured scope."
+commands.allow = ["meeting_pass_failed"]
+
+[[permission]]
+identifier = "deny-meeting-pass-failed"
+description = "Denies the meeting_pass_failed command without any pre-configured scope."
+commands.deny = ["meeting_pass_failed"]

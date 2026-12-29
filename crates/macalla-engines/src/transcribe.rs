@@ -37,6 +37,13 @@ pub(crate) fn open(spec: &'static ModelSpec, path: &Path) -> Result<Box<dyn SttE
         Family::Whisper => Box::new(crate::whisper::WhisperEngine::load(spec, path)?),
         Family::CohereV2 => Box::new(crate::cohere::CohereEngine::load(spec, path)?),
         Family::Voxtral => Box::new(crate::voxtral::VoxtralEngine::load(path)?),
+        // The registry lists no engine on it, so this is a bug if reached.
+        Family::NemotronDiarization => {
+            return Err(Error::Stt {
+                engine: "registry",
+                message: format!("{} is not a transcription model", spec.id),
+            })
+        }
     })
 }
 
@@ -48,36 +55,91 @@ const QUEUE: usize = 50;
 pub(crate) struct Loaded {
     pub model: transcribe_cpp::Model,
     pub session: transcribe_cpp::Session,
+    /// Open until the model's first run returns ([`crate::gpu::Fence`]).
+    /// Last, so it ends after the model and session are freed.
+    pub fence: crate::gpu::Fence,
+}
+
+/// Load a model file with the runtime started: logging quieted and backends
+/// registered, once per process each. Shared by every user of the runtime,
+/// the diarization separator included, which opens its own kind of session.
+///
+/// Every model in the process loads here, so this is where a load on the
+/// graphics card is fenced ([`crate::CardTrial`]): begun before the
+/// backends are registered (which already runs the card's driver) and the
+/// model loads, ended at once if the model landed on the processor, and
+/// otherwise by its first run, which the caller owns along with the
+/// returned fence.
+pub(crate) fn load_model(path: &Path, engine: &'static str) -> Result<Fenced> {
+    // The library prints decoder statistics to stderr on every run.
+    // Once, before any model exists, per its contract.
+    static QUIET: std::sync::Once = std::sync::Once::new();
+    QUIET.call_once(transcribe_cpp::disable_logging);
+    let (fence, place) = crate::gpu::begin(engine);
+    backends().map_err(|message| Error::Stt {
+        engine,
+        message: message.clone(),
+    })?;
+    let options = transcribe_cpp::ModelOptions {
+        backend: match place {
+            crate::gpu::Place::Default => transcribe_cpp::Backend::Auto,
+            crate::gpu::Place::Processor => transcribe_cpp::Backend::Cpu,
+        },
+        ..Default::default()
+    };
+    let started = std::time::Instant::now();
+    let model = transcribe_cpp::Model::load_with(path, &options).map_err(|e| Error::Stt {
+        engine,
+        message: format!("loading {}: {e}", path.display()),
+    })?;
+    let device = model.device().ok().map(|d| d.device_type);
+    fence.loaded_on(match device {
+        Some(transcribe_cpp::DeviceType::Cpu | transcribe_cpp::DeviceType::Accel) => {
+            crate::gpu::Device::Processor
+        }
+        Some(_) => crate::gpu::Device::Card,
+        None => crate::gpu::Device::Unknown,
+    });
+    tracing::info!(
+        engine,
+        backend = %model.backend(),
+        // Which kind of device the runtime says the model is on, for the
+        // log only: a start on the graphics card does not trust it.
+        device = ?device,
+        load_ms = started.elapsed().as_millis() as u64,
+        "model loaded"
+    );
+    Ok(Fenced { model, fence })
+}
+
+/// A model and its fence, in this order, so that an early return drops the
+/// model before the fence ends.
+pub(crate) struct Fenced {
+    pub model: transcribe_cpp::Model,
+    pub fence: crate::gpu::Fence,
 }
 
 /// Load a model from a file in the store. The first load on a machine compiles
 /// the Metal shader library and takes around ten seconds; every later one is
 /// under half a second.
 pub(crate) fn load(path: &Path, engine: &'static str) -> Result<Loaded> {
-    // The library prints decoder statistics to stderr on every run.
-    // Once, before any model exists, per its contract.
-    static QUIET: std::sync::Once = std::sync::Once::new();
-    QUIET.call_once(transcribe_cpp::disable_logging);
-    backends().map_err(|message| Error::Stt {
-        engine,
-        message: message.clone(),
-    })?;
-    let started = std::time::Instant::now();
-    let model = transcribe_cpp::Model::load(path).map_err(|e| Error::Stt {
-        engine,
-        message: format!("loading {}: {e}", path.display()),
-    })?;
-    let session = model.session().map_err(|e| Error::Stt {
+    let fenced = load_model(path, engine)?;
+    let session = fenced.model.session().map_err(|e| Error::Stt {
         engine,
         message: format!("opening a session: {e}"),
     })?;
-    tracing::info!(
-        engine,
-        backend = %model.backend(),
-        load_ms = started.elapsed().as_millis() as u64,
-        "model loaded"
-    );
-    Ok(Loaded { model, session })
+    let Fenced { model, fence } = fenced;
+    Ok(Loaded {
+        model,
+        session,
+        fence,
+    })
+}
+
+/// The mask to register backends under, or `None` for the runtime's own
+/// default. Only a build with a backend to switch off is ever narrowed.
+fn backend_mask(gpu_allowed: bool, switchable: bool) -> Option<transcribe_cpp::BackendMask> {
+    (switchable && !gpu_allowed).then_some(transcribe_cpp::BackendMask::CPU)
 }
 
 /// Register the compute backends, once per process, before the first model.
@@ -85,14 +147,22 @@ pub(crate) fn load(path: &Path, engine: &'static str) -> Result<Loaded> {
 /// Where the build ships them as loadable modules (Windows x64), this loads
 /// them from the folder holding the transcribe.cpp library, the executable's
 /// own, and the CPU module picked is the best one this PC's processor runs.
-/// Elsewhere they are compiled in and this does nothing. The contract allows
-/// one attempt per process, so the outcome is kept and every later load
-/// gets the same answer.
+/// Elsewhere they are compiled in and this does nothing. Unless an app has
+/// allowed the graphics card ([`crate::set_gpu_allowed`]), only the CPU is
+/// registered where there is a card to keep out.
+/// The contract allows one attempt per process, so the outcome is kept and
+/// every later load gets the same answer.
 fn backends() -> std::result::Result<(), &'static String> {
     static INIT: std::sync::OnceLock<std::result::Result<(), String>> = std::sync::OnceLock::new();
     INIT.get_or_init(|| {
-        transcribe_cpp::init_backends_default()
-            .map_err(|e| format!("registering compute backends: {e}"))?;
+        match backend_mask(crate::gpu::gpu_allowed(), crate::GPU_SWITCHABLE) {
+            Some(mask) => {
+                tracing::info!("graphics card not allowed; registering the CPU only");
+                transcribe_cpp::init_backends_with(None::<&Path>, mask)
+            }
+            None => transcribe_cpp::init_backends_default(),
+        }
+        .map_err(|e| format!("registering compute backends: {e}"))?;
         let devices: Vec<String> = transcribe_cpp::devices()
             .iter()
             .map(|d| format!("{} ({})", d.name, d.description))
@@ -112,6 +182,7 @@ pub(crate) struct Batch {
     engine: &'static str,
     session: Mutex<transcribe_cpp::Session>,
     model: transcribe_cpp::Model,
+    fence: crate::gpu::Fence,
 }
 
 impl Batch {
@@ -120,6 +191,7 @@ impl Batch {
             engine,
             session: Mutex::new(loaded.session),
             model: loaded.model,
+            fence: loaded.fence,
         }
     }
 
@@ -139,8 +211,10 @@ impl Batch {
             // `lock_recovering` for why that is safe for this FFI session.
             let mut session = crate::session_lock::lock_recovering(&self.session, self.engine);
             session.run(&audio.samples, options)
-        }
-        .map_err(|e| Error::Stt {
+        };
+        // The first run returned, an answer or an error alike.
+        self.fence.ran();
+        let result = result.map_err(|e| Error::Stt {
             engine: self.engine,
             message: e.to_string(),
         })?;
@@ -293,10 +367,11 @@ fn serve(mut loaded: Loaded, jobs: Receiver<Job>) {
                     .run(&samples, &run)
                     .map(|t| t.text.trim().to_string())
                     .map_err(|e| e.to_string());
+                loaded.fence.ran();
                 let _ = reply.send(result);
             }
             Job::Stream { run, input, output } => {
-                stream(&mut loaded.session, &run, &input, &output)
+                stream(&mut loaded.session, &run, &input, &output, &loaded.fence)
             }
         }
     }
@@ -305,12 +380,14 @@ fn serve(mut loaded: Loaded, jobs: Receiver<Job>) {
 
 /// One stream, start to finish, on the session's thread. Input closing without
 /// a finish is an abandoned dictation, and dropping the stream resets the
-/// session for the next one.
+/// session for the next one. The first feed that moved the model on, a
+/// failure, or the finish ends `fence`.
 fn stream(
     session: &mut transcribe_cpp::Session,
     run: &transcribe_cpp::RunOptions,
     input: &Receiver<Input>,
     output: &Sender<Output>,
+    fence: &crate::gpu::Fence,
 ) {
     let mut stream = match session.stream(run, &transcribe_cpp::StreamOptions::default()) {
         Ok(stream) => stream,
@@ -322,17 +399,24 @@ fn stream(
     while let Ok(item) = input.recv() {
         match item {
             Input::Samples(samples) => match stream.feed(&samples) {
-                Ok(update) if update.result_changed => {
-                    let _ = output.send(Output::Text(stream.text().display()));
+                Ok(update) => {
+                    if fed_the_model(&update) {
+                        fence.ran();
+                    }
+                    if update.result_changed {
+                        let _ = output.send(Output::Text(stream.text().display()));
+                    }
                 }
-                Ok(_) => {}
                 Err(e) => {
+                    fence.ran();
                     let _ = output.send(Output::Failed(e.to_string()));
                     return;
                 }
             },
             Input::Finish => {
-                let done = match stream.finalize() {
+                let finished = stream.finalize();
+                fence.ran();
+                let done = match finished {
                     Ok(_) => Output::Final(stream.snapshot().text),
                     Err(e) => Output::Failed(e.to_string()),
                 };
@@ -341,6 +425,11 @@ fn stream(
             }
         }
     }
+}
+
+/// Whether a feed moved the model on: audio committed, or text changed.
+fn fed_the_model(update: &transcribe_cpp::StreamUpdate) -> bool {
+    update.audio_committed_ms > 0 || update.result_changed
 }
 
 /// The record loop's end of a stream on the session's thread.
@@ -426,5 +515,84 @@ impl SttStream for WorkerStream {
                 Err(_) => return Err(stopped(self.engine)),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// Every model in the process loads in `load_model`, so the fence is
+    /// begun there before anything touches the card: before the backends are
+    /// registered, which runs the card's driver, and before the load.
+    #[test]
+    fn every_load_begins_its_graphics_card_fence_before_the_card_is_touched() {
+        let source = include_str!("transcribe.rs");
+        let body = &source[source.find("pub(crate) fn load_model(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        let begun = body.find("crate::gpu::begin(engine)").expect("begun");
+        assert!(begun < body.find("backends()").expect("backends"));
+        assert!(begun < body.find("Model::load_with(").expect("load"));
+        assert!(
+            body.contains("fence.loaded_on("),
+            "a processor load ends at once"
+        );
+    }
+
+    /// Every production source file in the crate, test modules cut off:
+    /// exactly one way into a model, the fenced one above.
+    #[test]
+    fn the_crate_has_exactly_one_production_model_load() {
+        fn walk(dir: &Path, found: &mut Vec<(std::path::PathBuf, usize)>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(&path, found);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    let source = std::fs::read_to_string(&path).unwrap();
+                    let production = source
+                        .find("\n#[cfg(test)]\nmod tests")
+                        .map_or(source.as_str(), |at| &source[..at]);
+                    let loads = production.matches("Model::load").count();
+                    if loads > 0 {
+                        found.push((path, loads));
+                    }
+                }
+            }
+        }
+        let mut found = Vec::new();
+        walk(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut found,
+        );
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].0.ends_with("transcribe.rs") && found[0].1 == 1,
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn a_feed_moved_the_model_on_when_audio_was_committed_or_text_changed() {
+        use transcribe_cpp::StreamUpdate;
+        assert!(!fed_the_model(&StreamUpdate::default()), "buffered only");
+        assert!(fed_the_model(&StreamUpdate {
+            audio_committed_ms: 80,
+            ..StreamUpdate::default()
+        }));
+        assert!(fed_the_model(&StreamUpdate {
+            result_changed: true,
+            ..StreamUpdate::default()
+        }));
+    }
+
+    use super::*;
+    use transcribe_cpp::BackendMask;
+
+    /// The decision alone: nothing here registers a backend.
+    #[test]
+    fn only_a_build_with_a_graphics_backend_is_held_to_the_processor_when_asked() {
+        assert_eq!(backend_mask(false, true), Some(BackendMask::CPU));
+        assert_eq!(backend_mask(true, true), None, "the default registration");
+        assert_eq!(backend_mask(false, false), None, "Metal is left alone");
+        assert_eq!(backend_mask(true, false), None);
     }
 }

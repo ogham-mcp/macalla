@@ -12,13 +12,15 @@
     "windows": [
       {
         "label": "main",
+        "create": false,
         "title": "Macalla",
-        "width": 560,
+        "width": 756,
         "height": 680,
         "visible": false
       },
       {
         "label": "overlay",
+        "create": false,
         "url": "overlay.html",
         "title": "Macalla",
         "width": 360,
@@ -28,6 +30,22 @@
         "visible": false,
         "focus": false,
         "focusable": false,
+        "acceptFirstMouse": true,
+        "resizable": false,
+        "skipTaskbar": true,
+        "visibleOnAllWorkspaces": true
+      },
+      {
+        "label": "pill",
+        "create": false,
+        "url": "pill.html",
+        "title": "Macalla",
+        "width": 100,
+        "height": 28,
+        "decorations": false,
+        "alwaysOnTop": true,
+        "visible": false,
+        "focus": false,
         "acceptFirstMouse": true,
         "resizable": false,
         "skipTaskbar": true,

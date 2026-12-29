@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-meeting-unrecovered"
+description = "Enables the meeting_unrecovered command without any pre-configured scope."
+commands.allow = ["meeting_unrecovered"]
+
+[[permission]]
+identifier = "deny-meeting-unrecovered"
+description = "Denies the meeting_unrecovered command without any pre-configured scope."
+commands.deny = ["meeting_unrecovered"]

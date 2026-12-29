@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! Wording for the Shortcut settings card (`shortcut.rs`, drawn by
-//! `apps/desktop/src/App.tsx`'s `ShortcutCard`): the app's wording rule, one
+//! `apps/desktop/src/pages/DictationPage.tsx`'s `ShortcutCard`): the app's wording rule, one
 //! whole sentence or label per entry. A placeholder is named in braces and
 //! filled in by `shortcut.rs`; a key's own name is data.
 //!

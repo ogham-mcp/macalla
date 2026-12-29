@@ -8,7 +8,7 @@
 //!
 //! `ADDED`, `UPDATED` and [`crate::files::TranscriptWordsView`]'s
 //! `correction_offer` are templates with named placeholders, filled by the
-//! page (`fill` in `App.tsx`), the same as `meeting_words.rs`'s own.
+//! page (`fill.ts`), the same as `meeting_words.rs`'s own.
 
 /// The button that opens the form to add a term: History's own, and the
 /// Files page's offer under a corrected turn.
@@ -33,5 +33,5 @@ pub(crate) const CORRECTION_OFFER: &str = "Macalla heard \"{heard}\". Add \"{wri
 // `WORDS_NOT_LOADED` is not here: it is said when *this catalogue itself*
 // could not be fetched, so it can never be one more field on the view this
 // module hands back -- asking again would be the exact call that just
-// failed. It lives as a constant in `App.tsx`, with a comment pointing
+// failed. It lives as a constant in `pages/HistoryPage.tsx`, with a comment pointing
 // back to this file.

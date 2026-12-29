@@ -16,6 +16,19 @@ use serde_json::Value;
 /// Answer one request on `listener` with `status` and `body`, and hand back
 /// what arrived: the request head, lower-cased, and the JSON body.
 pub fn answer(listener: &TcpListener, status: &str, body: &str) -> (String, Value) {
+    let (head, sent) = answer_raw(listener, status, body);
+    // A GET has no body at all; only a POST/PUT sends JSON to parse.
+    let sent = if sent.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_str(&sent).unwrap()
+    };
+    (head, sent)
+}
+
+/// [`answer`], handing back the body exactly as it arrived, so a test can see
+/// the order its keys were written in, which a parsed [`Value`] does not keep.
+pub fn answer_raw(listener: &TcpListener, status: &str, body: &str) -> (String, String) {
     let (mut stream, _) = listener.accept().unwrap();
     let mut reader = BufReader::new(stream.try_clone().unwrap());
     let (mut head, mut length) = (String::new(), 0);
@@ -40,13 +53,7 @@ pub fn answer(listener: &TcpListener, status: &str, body: &str) -> (String, Valu
         body.len()
     )
     .unwrap();
-    // A GET has no body at all; only a POST/PUT sends JSON to parse.
-    let sent = if sent.is_empty() {
-        Value::Null
-    } else {
-        serde_json::from_slice(&sent).unwrap()
-    };
-    (head, sent)
+    (head, String::from_utf8(sent).unwrap())
 }
 
 /// A server that answers one request.
@@ -55,6 +62,24 @@ pub fn serve_once(status: &str, body: String) -> (String, JoinHandle<(String, Va
     let address = format!("http://{}", listener.local_addr().unwrap());
     let status = status.to_string();
     let server = thread::spawn(move || answer(&listener, &status, &body));
+    (address, server)
+}
+
+/// A server that answers requests in turn, one reply each, and hands back
+/// each body exactly as it arrived (see [`answer_raw`]).
+pub fn serve_raw(replies: Vec<(&str, String)>) -> (String, JoinHandle<Vec<String>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let replies: Vec<(String, String)> = replies
+        .into_iter()
+        .map(|(status, body)| (status.to_string(), body))
+        .collect();
+    let server = thread::spawn(move || {
+        replies
+            .iter()
+            .map(|(status, body)| answer_raw(&listener, status, body).1)
+            .collect()
+    });
     (address, server)
 }
 

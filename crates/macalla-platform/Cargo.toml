@@ -52,7 +52,7 @@ objc2 = { version = "0.6", features = ["exception"] }
 block2 = "0.6"
 # API keys in the login keychain (src/secrets.rs).
 apple-native-keyring-store = { version = "1.0.2", features = ["keychain"] }
-# System audio through a Core Audio process tap (src/system_audio.rs). All
+# System audio through a Core Audio process tap (src/system_audio/mac.rs). All
 # four are already in the lockfile through cpal, at these versions; only the
 # features the tap needs are asked for. `block2` and `dispatch2` are for
 # AudioDeviceCreateIOProcIDWithBlock, whose block Core Audio owns until the
@@ -85,6 +85,33 @@ windows-sys = { version = "0.101", optional = true, features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }
+# System audio through WASAPI loopback (src/system_audio/windows.rs and
+# examples/call_audio_probe.rs). Already in the lockfile at this version
+# through cpal and Tauri; only the API families loopback capture needs. Not
+# through cpal itself: its defaults and change listener cover the console
+# device only, its capture wait never times out, so it never wakes in
+# silence, and it ignores the silent-packet flag.
+windows = { version = "0.62", features = [
+    "Win32_Devices_FunctionDiscovery",
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_Media_KernelStreaming",
+    "Win32_Media_Multimedia",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_Shell_PropertiesSystem",
+] }
+# The `#[implement]` macro, for the default-device notice, expands to paths
+# under `windows_core`, so it is named directly. Already in the lockfile at
+# this version through `windows`.
+#
+# Both are held at 0.62 on purpose, with a Dependabot ignore: cpal, Tauri and
+# webview2-com are on 0.62, so moving alone adds a second copy of `windows`,
+# and the two must move together for `#[implement]` to build. Move both once
+# cpal and Tauri move. Review by 2027-01-24.
+windows-core = "0.62"
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 enigo = "0.6.1"

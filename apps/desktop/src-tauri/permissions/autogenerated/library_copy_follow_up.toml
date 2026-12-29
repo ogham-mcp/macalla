@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-library-copy-follow-up"
+description = "Enables the library_copy_follow_up command without any pre-configured scope."
+commands.allow = ["library_copy_follow_up"]
+
+[[permission]]
+identifier = "deny-library-copy-follow-up"
+description = "Denies the library_copy_follow_up command without any pre-configured scope."
+commands.deny = ["library_copy_follow_up"]

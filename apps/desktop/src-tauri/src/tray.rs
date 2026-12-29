@@ -361,7 +361,7 @@ struct MicMenuRow {
 }
 
 /// Mirrors the Microphone settings card's `<select>` (`MicrophoneCard` in
-/// `apps/desktop/src/App.tsx`) by mapping over the very rows
+/// `apps/desktop/src/pages/DictationPage.tsx`) by mapping over the very rows
 /// `commands::microphone_rows` built for it (`view.rows`, on the
 /// [`MicrophoneView`] `commands::microphone_view` returns): same entries,
 /// same order, same labels -- the app's wording rule, one source

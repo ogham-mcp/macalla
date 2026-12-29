@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-library-folders"
+description = "Enables the library_folders command without any pre-configured scope."
+commands.allow = ["library_folders"]
+
+[[permission]]
+identifier = "deny-library-folders"
+description = "Denies the library_folders command without any pre-configured scope."
+commands.deny = ["library_folders"]

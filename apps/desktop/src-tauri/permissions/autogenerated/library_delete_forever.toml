@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-library-delete-forever"
+description = "Enables the library_delete_forever command without any pre-configured scope."
+commands.allow = ["library_delete_forever"]
+
+[[permission]]
+identifier = "deny-library-delete-forever"
+description = "Denies the library_delete_forever command without any pre-configured scope."
+commands.deny = ["library_delete_forever"]

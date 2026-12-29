@@ -10,6 +10,11 @@
      2.55:1 on white and fails AA for text; this is 5.28:1, which
      also beats the 5.08:1 of the green it replaces. */
   --ready: #12796c;
+  --ready-soft: #d9ece9; /* the brand teal, softened */
+  --on-ready: #ffffff;
+  --sidebar-bg: #ececec;
+  --sidebar-hover: #d9ece9; /* the brand teal, softened */
+  --sidebar-on: #dcdcdc;
   /* Error text needs its own token per theme. It used to be a bare #c0392b
      in .card-error, which is 5.44:1 on the light card and only 2.64:1 on the
      dark one -- the one piece of text that must always be readable was the
@@ -31,6 +36,11 @@
     --text: #f0f0f0;
     --text-muted: #a0a0a0;
     --ready: #2bb5a0;  /* the brand teal itself, 5.62:1 on the dark card */
+    --ready-soft: #1c3531;
+    --on-ready: #0f1f1c;
+    --sidebar-bg: #252525;
+    --sidebar-hover: #1c3531; /* the brand teal, softened */
+    --sidebar-on: #383838;
     --error: #f28b82;  /* 6.01:1 on the dark card; #c0392b managed 2.64:1 */
     --pip-off: #484848;
     --echo: #c9b8a8;  /* darkened for a light ground in the mockup; lightened back here */
@@ -55,10 +65,10 @@ body {
   flex-direction: column;
   gap: 8px;
   padding: 16px;
-  /* Matches the main window's width in tauri.conf.json: 560, widened from
-     480 on 2026-09-09 so a History row holds its timestamp and three
-     buttons, and the coming engine and key screens have room. Slimmer
-     than a settings window needs to be was the wrong economy. */
+  /* The page's width beside the sidebar: the window in tauri.conf.json is
+     this plus the sidebar's 196 px. 560 was the whole window's
+     width before the sidebar, widened from 480 on 2026-09-09 so a History
+     row holds its timestamp and three buttons. */
   max-width: 560px;
   margin: 0 auto;
 }
@@ -395,6 +405,14 @@ body {
   color: var(--text-muted);
 }
 
+/* The checklist's speech model and Meetings steps: choices to make, so set
+   apart like the Try it row and not muted like .steps-also. */
+.steps-models {
+  margin-top: 4px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+}
+
 /* The checklist's last row, where the person tries a dictation without
    leaving the window. Divided from the rows above like .steps-also, but not
    muted: it is something to do, not context. */
@@ -527,7 +545,8 @@ body {
 /* Above a summary written before the transcript was corrected: in the
    text's own colour and weight, apart from the muted lines around it, so the
    summary never looks current. `.card p` would otherwise make it muted. */
-.card p.summary-stale {
+.card p.summary-stale,
+.summary p.summary-stale {
   color: var(--text);
   font-weight: 600;
   margin-bottom: 4px;
@@ -697,17 +716,6 @@ body {
 
 
 /* ---- Models page ---- */
-
-.page-head h1 {
-  margin: 2px 0 2px;
-  font-size: 17px;
-  font-weight: 650;
-}
-
-.page-head p {
-  margin: 0;
-  color: var(--text-muted);
-}
 
 /* Accuracy as five dots, the brand's own mark rather than a bar or a count.
    The measured figure is in the title, for a tooltip. */
@@ -1041,4 +1049,693 @@ body {
   font-size: 12px;
   line-height: 1.4;
   color: var(--text-muted);
+}
+
+/* The main window: pages on the left, the page beside them.
+   The sidebar's 196 px plus the page's 560 is the window's width in
+   tauri.conf.json; change them together. */
+.shell {
+  display: flex;
+  min-height: 100vh;
+}
+
+.sidebar {
+  display: flex;
+  flex-direction: column;
+  flex: none;
+  width: 196px;
+  box-sizing: border-box;
+  padding: 12px 10px;
+  border-right: 1px solid var(--border);
+  background: var(--sidebar-bg);
+  position: sticky;
+  top: 0;
+  height: 100vh;
+  overflow-y: auto;
+}
+
+.sidebar-group + .sidebar-group {
+  margin-top: 14px;
+}
+
+.sidebar-heading {
+  margin: 0 8px 4px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.sidebar-page {
+  display: block;
+  width: 100%;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+/* A folder under Meetings: the same row, indented. */
+.sidebar-folder {
+  padding-left: 22px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sidebar-page:hover {
+  background: var(--sidebar-hover);
+}
+
+.sidebar-page.on {
+  background: var(--sidebar-on);
+  font-weight: 600;
+}
+
+.sidebar-page:focus-visible {
+  outline: 2px solid var(--ready);
+  outline-offset: 1px;
+}
+
+.page {
+  flex: 1;
+  min-width: 0;
+}
+/* A sidebar page's title and the line under it, drawn by the shell above
+   the page's cards, at the cards' width. */
+.page-head {
+  max-width: 560px;
+  margin: 0 auto;
+  padding: 16px 16px 0;
+}
+.page-head h1 {
+  margin: 2px 0 4px;
+  font-size: 17px;
+  font-weight: 650;
+}
+.page-head p {
+  margin: 0;
+  color: var(--text-muted);
+}
+
+/* The sidebar's Start meeting button, above the pages. */
+.sidebar-start {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  width: 100%;
+  margin: 0 0 10px;
+  padding: 7px 10px;
+  border: 0;
+  border-radius: 7px;
+  background: var(--ready);
+  color: var(--on-ready);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.sidebar-start:focus-visible {
+  outline: 2px solid var(--ready);
+  outline-offset: 2px;
+}
+
+.sidebar-start-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+/* A button that is the page's main action, as Finish is on a recording. */
+.button.primary {
+  background: var(--ready);
+  border-color: var(--ready);
+  color: var(--on-ready);
+}
+
+.button.danger {
+  border-color: var(--error);
+  color: var(--error);
+}
+
+/* The recording's mark: a pulsing dot and its word. */
+.recording-mark {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--error);
+  font-weight: 600;
+}
+
+.recording-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: currentColor;
+  animation: recording-pulse 1.4s infinite;
+}
+
+@keyframes recording-pulse {
+  50% {
+    opacity: 0.25;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .recording-dot {
+    animation: none;
+  }
+}
+
+/* The Meetings library: one heading a day, one row a meeting. */
+.day-heading {
+  margin: 12px 2px 6px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.library-search input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: none;
+  color: var(--text);
+  font: inherit;
+}
+
+.library-search input:focus {
+  border-color: var(--ready);
+  outline: none;
+}
+
+.library-search .card-meta {
+  margin: 6px 2px 0;
+}
+
+.day-group:first-child .day-heading {
+  margin-top: 0;
+}
+
+.meeting-row {
+  display: grid;
+  grid-template-columns: 64px 1fr auto;
+  gap: 12px;
+  align-items: center;
+  width: 100%;
+  margin-bottom: 6px;
+  padding: 10px 14px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--card-bg);
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.meeting-row:hover {
+  border-color: var(--ready);
+}
+
+.meeting-row:focus-visible {
+  outline: 2px solid var(--ready);
+  outline-offset: 2px;
+}
+
+.trash-row {
+  display: grid;
+  grid-template-columns: 150px 1fr auto;
+  gap: 4px 12px;
+  align-items: center;
+  margin-bottom: 6px;
+  padding: 10px 14px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--card-bg);
+}
+
+.trash-row .button-row {
+  grid-column: 1 / -1;
+}
+
+.meeting-when {
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.3;
+}
+
+.meeting-title {
+  min-width: 0;
+  overflow: hidden;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.avatars {
+  display: inline-flex;
+  gap: 3px;
+}
+
+.avatar {
+  display: grid;
+  place-items: center;
+  min-width: 22px;
+  height: 22px;
+  padding: 0 3px;
+  border-radius: 11px;
+  background: var(--ready-soft);
+  color: var(--ready);
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.avatar.you {
+  background: var(--ready);
+  color: var(--on-ready);
+}
+
+.avatar.other {
+  background: var(--border);
+  color: var(--text-muted);
+}
+
+/* A meeting's page. */
+.meeting-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  align-items: flex-start;
+}
+
+.meeting-head .button-row {
+  margin-top: 0;
+}
+
+.meeting-title-input {
+  flex: 1;
+  min-width: 0;
+  padding: 2px 6px;
+  margin-left: -6px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  font-size: 17px;
+  font-weight: 650;
+}
+
+.meeting-title-input:hover {
+  border-color: var(--border);
+}
+
+.meeting-title-input:focus {
+  border-color: var(--ready);
+  outline: none;
+}
+
+.meeting-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.meeting-chip {
+  padding: 1px 9px;
+  border: 1px solid var(--border);
+  border-radius: 11px;
+  background: var(--card-bg);
+  color: var(--text-muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+/* The folder chip is a button, then a choice, then a box: all chip-sized. */
+.meeting-chip-button {
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.meeting-chip-button:hover {
+  border-color: var(--ready);
+}
+
+.meeting-chip-select {
+  font: inherit;
+  font-size: 12px;
+  padding-top: 0;
+  padding-bottom: 0;
+}
+
+.meeting-chip-edit {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.meeting-chip-input {
+  font: inherit;
+  font-size: 12px;
+  padding: 1px 9px;
+  border: 1px solid var(--border);
+  border-radius: 11px;
+  background: var(--card-bg);
+  color: var(--text);
+}
+
+.meeting-chip-input:focus {
+  border-color: var(--ready);
+  outline: none;
+}
+
+.tabs {
+  display: flex;
+  gap: 2px;
+  border-bottom: 1px solid var(--border);
+}
+
+.tab {
+  margin-bottom: -1px;
+  padding: 6px 12px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: none;
+  color: var(--text-muted);
+  font: inherit;
+  cursor: pointer;
+}
+
+.tab.on {
+  border-bottom-color: var(--ready);
+  color: var(--text);
+  font-weight: 600;
+}
+
+.tab:focus-visible {
+  outline: 2px solid var(--ready);
+  outline-offset: -2px;
+}
+
+.transcript .line {
+  display: grid;
+  grid-template-columns: 44px 1fr;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  transition: background-color 0.6s ease;
+}
+
+.transcript .line p {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.transcript .line.hit {
+  /* The brand teal at 22%, for a web view without color-mix(); the line
+     after wins where it is known. */
+  background-color: rgba(43, 181, 160, 0.22);
+  background-color: color-mix(in srgb, var(--source) 22%, transparent);
+  transition: none;
+}
+
+.line-time {
+  padding-top: 1px;
+  color: var(--text-muted);
+  font-family: ui-monospace, "SF Mono", Menlo, monospace;
+  font-size: 11.5px;
+}
+
+.who {
+  margin-right: 6px;
+  font-size: 12.5px;
+  font-weight: 650;
+  color: var(--text-muted);
+}
+
+.who.you {
+  color: var(--ready);
+}
+
+/* A speaker's name in a finished meeting is a button: it opens the box that
+   renames them. It reads as the name it is, and shows it can be pressed on
+   hover and focus only. */
+.who-button {
+  padding: 0;
+  border: 0;
+  border-bottom: 1px dashed var(--text-muted);
+  background: none;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 650;
+  cursor: pointer;
+}
+
+.who-button:focus-visible {
+  outline: 2px solid var(--ready);
+  outline-offset: 2px;
+}
+
+/* A line's small action to change its speaker: out of the way until the
+   line is pointed at or reached by keyboard. */
+.line-action {
+  margin-left: 8px;
+  opacity: 0;
+  white-space: nowrap;
+}
+
+.transcript .line:hover .line-action,
+.transcript .line:focus-within .line-action {
+  opacity: 1;
+}
+
+.link-button {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 12px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.link-button:hover {
+  color: var(--text);
+  text-decoration: underline;
+}
+
+.link-button:focus-visible {
+  outline: 2px solid var(--ready);
+  outline-offset: 2px;
+}
+
+/* A speaker's name turned into a box (the mockup's .editor), on a row of its
+   own under the line, so the line's words keep their whole width. */
+.line-editor {
+  grid-column: 2 / -1;
+}
+
+.editor {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.editor input {
+  width: 130px;
+  padding: 2px 8px;
+  border: 1px solid var(--ready);
+  border-radius: 6px;
+  background: var(--card-bg);
+  color: var(--text);
+  font: inherit;
+  font-size: 12.5px;
+}
+
+.editor .button {
+  padding: 2px 10px;
+}
+
+.button.ghost {
+  border-color: transparent;
+  color: var(--text-muted);
+}
+
+.mergenote {
+  margin: 4px 0 6px;
+  padding: 7px 10px;
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--ready);
+  border-radius: 6px;
+  background: var(--card-bg);
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.notes-area {
+  width: 100%;
+  min-height: 210px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--card-bg);
+  color: var(--text);
+  font: inherit;
+  line-height: 1.55;
+  resize: vertical;
+}
+
+.notes-area:focus-visible {
+  outline: 2px solid var(--ready);
+  outline-offset: 2px;
+}
+
+/* The Ask tab's question box and its button, on one line. */
+.ask-row {
+  display: flex;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.ask-field {
+  flex: 1;
+  min-width: 0;
+  padding: 5px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--card-bg);
+  color: var(--text);
+  font: inherit;
+}
+
+.ask-field:focus-visible {
+  outline: 2px solid var(--ready);
+  outline-offset: 2px;
+}
+
+.ask-question {
+  margin: 14px 0 0;
+  font-weight: 650;
+}
+
+.ask-result:focus {
+  outline: none;
+}
+
+.ask .summary-items {
+  margin-top: 8px;
+}
+
+.summary-heading {
+  margin: 14px 0 4px;
+  font-size: 11px;
+  font-weight: 650;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.summary-items {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.summary-items li {
+  padding: 8px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.summary-items li:last-child {
+  border-bottom: 0;
+}
+
+.summary-owner {
+  margin-left: 6px;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+/* An action item's owner, as a choice: as small and quiet as the owner it
+   replaces, beside the item's text. */
+.owner-select {
+  margin-left: 6px;
+  padding: 1px 6px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.quote-chip {
+  margin-top: 3px;
+  padding: 1px 9px;
+  border: 0;
+  border-radius: 10px;
+  background: var(--ready-soft);
+  color: var(--ready);
+  font: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.quote-chip:hover {
+  text-decoration: underline;
+}
+
+/* From the notes: no turn to go to, so it is no button. */
+.quote-chip-note {
+  display: inline-block;
+  cursor: default;
+}
+
+.quote-chip-note:hover {
+  text-decoration: none;
+}
+
+.quote-chip:focus-visible {
+  outline: 2px solid var(--ready);
+  outline-offset: 2px;
+}
+
+/* The version at the foot of the sidebar: a quiet way to About. */
+.sidebar-version {
+  margin-top: auto;
+  padding: 10px 8px 2px;
+  border: 0;
+  background: none;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 11px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.sidebar-version:hover {
+  color: var(--ready);
+}
+
+.follow-up {
+  margin-top: 18px;
+}
+
+.follow-up .notes-area {
+  margin: 8px 0;
+}
+
+.follow-up-draft {
+  min-height: 180px;
 }

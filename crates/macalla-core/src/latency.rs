@@ -71,6 +71,16 @@ pub struct Dictation {
     pub total_ms: f64,
     /// Samples lost because the pipeline thread fell behind. Non-zero is a bug.
     pub overruns: u64,
+    /// Frames the device skipped, by its own timestamps, put back as
+    /// silence. Frames, where `overruns` counts samples. Defaulted so a
+    /// timing History stored before this field existed still reads, and
+    /// left out when 0 so a dictation with no skip stores the same bytes.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub skipped: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 impl Dictation {
@@ -202,6 +212,12 @@ impl Latencies {
         if overruns > 0 {
             out.push_str(&format!("  DROPPED AUDIO: {overruns} samples\n"));
         }
+        let skipped: u64 = self.samples.iter().map(|d| d.skipped).sum();
+        if skipped > 0 {
+            out.push_str(&format!(
+                "  SKIPPED BY THE DEVICE: {skipped} frames, put back as silence\n"
+            ));
+        }
         out
     }
 }
@@ -216,6 +232,30 @@ mod tests {
             stt_ms: Some(total * 0.9),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn skipped_frames_are_reported_beside_dropped_audio() {
+        let mut l = Latencies::new();
+        l.record(Dictation {
+            skipped: 480,
+            ..at(100.0)
+        });
+        l.record(Dictation {
+            skipped: 960,
+            overruns: 2,
+            ..at(100.0)
+        });
+        let report = l.report();
+        assert!(report.contains("DROPPED AUDIO: 2 samples"), "{report}");
+        assert!(
+            report.contains("SKIPPED BY THE DEVICE: 1440 frames"),
+            "{report}"
+        );
+        let quiet = Latencies::new().report();
+        assert!(!quiet.contains("SKIPPED"), "{quiet}");
+        let stored = serde_json::to_string(&at(1.0)).unwrap();
+        assert!(!stored.contains("skipped"), "{stored}");
     }
 
     #[test]

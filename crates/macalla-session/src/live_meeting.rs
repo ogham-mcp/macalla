@@ -35,25 +35,33 @@
 //!   long ago. A system-audio tap macOS refused delivers correctly-clocked
 //!   zeros and no error, so health is judged by signal, never by how many
 //!   samples arrived.
-//! - **No audio is kept.** Samples go to the engine a poll at a time and are
-//!   let go; only the text is held until the meeting ends.
+//! - **Sound is kept only when asked.** Samples go to the engine a poll at a
+//!   time and are let go, and only the text is held until the meeting ends,
+//!   unless the caller asks for the sound to be kept in pieces on disk
+//!   ([`Prepared::keeping_pieces`], [`crate::recording`]), so a crash keeps
+//!   what was said; [`meeting::transcribe_streams`] hears such a meeting
+//!   back.
 
 use crate::meeting::{self, MeetingTools, MeetingTranscript};
+use crate::recording::{self, Recording, RecordingStopped, Tap};
+use crate::separation::LiveLabelsOff;
 use crate::{Error, Result, POLL};
 use macalla_core::audio::SAMPLE_RATE;
 use macalla_core::pipeline::Pipeline;
+use macalla_core::speakers::{Separation, SeparatorStream};
 use macalla_core::stt::{self, EngineCaps, SttEngine, SttStream, Transcript, STREAM_CHUNK};
 use macalla_core::vtt::Turn;
 use macalla_platform::audio::Capture;
 use macalla_platform::system_audio::{CaptureError, OpenError, SystemAudio};
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// The speaker a microphone's turns carry when the call has its own stream.
 /// A name, as a VTT file's speaker names are: data, not wording.
-pub const YOU: &str = "You";
+pub const YOU: &str = macalla_core::meetings::YOU_SPEAKER;
 
 /// The speaker the call audio's turns carry.
 pub const OTHERS: &str = "Others";
@@ -78,6 +86,18 @@ const PROGRESS_TICK: Duration = Duration::from_secs(1);
 ///   dropped buffer, a device that went away and came back), it fills the
 ///   gap with zeros of the same length, so its sample count keeps pace with
 ///   the other source's.
+/// - **Known limit, Linux:** the microphone fills gaps only where its
+///   device's timestamps are trusted, macOS and Windows. On Linux a cycle
+///   the device skipped, or the time the stream takes to rebuild when the
+///   microphone changes its sample rate, is not filled, and the microphone
+///   runs behind by it. Linux has no call-audio source, so there is no
+///   second voice for it to fall behind. Elsewhere the rebuild's time is
+///   filled as a skip is, up to the same cap.
+/// - **Known limit, a switch as the microphone starts:** on macOS and
+///   Windows the rebuild's time is filled only when the microphone had
+///   already been delivering audio steadily before the switch. If the
+///   switch comes as the microphone starts, which opening it can cause on
+///   a Bluetooth headset, the time it takes is not filled.
 ///
 /// **Known and not corrected: the clocks drift.** Each source counts samples
 /// by its own device's clock, and two devices' clocks disagree by tens of
@@ -100,6 +120,13 @@ pub trait Source: Send {
 
     /// Stop, and append the tail to `out`.
     fn finish_into(self: Box<Self>, out: &mut Vec<f32>) -> Result<usize>;
+
+    /// How many times this source has rebuilt its capture to follow a
+    /// change in the sound it hears, since it opened. Only ever goes up. A
+    /// source that never rebuilds, the microphone among them, says zero.
+    fn rebuilds(&self) -> u64 {
+        0
+    }
 }
 
 impl Source for Capture {
@@ -160,14 +187,19 @@ impl Source for SystemAudio {
     fn finish_into(self: Box<Self>, out: &mut Vec<f32>) -> Result<usize> {
         Ok(SystemAudio::finish_into(*self, out)?)
     }
+
+    fn rebuilds(&self) -> u64 {
+        SystemAudio::rebuilds(self)
+    }
 }
 
-/// A running capture's failure, as the meeting's: a format change is typed
-/// for the app to say, and a resampler's failure is the core's.
+/// A running capture's failure, as the meeting's: a format change and a
+/// device change are typed for the app to say, and a resampler's failure is the core's.
 impl From<CaptureError> for Error {
     fn from(error: CaptureError) -> Self {
         match error {
             CaptureError::FormatChanged => Error::CallAudioFormatChanged,
+            CaptureError::DeviceChanged => Error::CallAudioDeviceChanged,
             CaptureError::Chain(error) => Error::Core(error),
         }
     }
@@ -185,9 +217,30 @@ pub fn open_microphone(device: Option<&str>) -> Result<Box<dyn Source>> {
     Ok(Box::new(Capture::open(device, RING_SECONDS)?))
 }
 
+/// Whether this build hears a call's other side: macOS does, Windows only
+/// with the `windows-call-audio` feature, and no other system yet
+/// ([`SystemAudio::open`] is [`OpenError::Unsupported`] there). Without it a
+/// live meeting hears the microphone alone and no speaker is labelled in it,
+/// so the apps ask this before promising either. [`open_call_audio`] is
+/// gated on the same value.
+pub const HEARS_CALL_AUDIO: bool = cfg!(any(
+    target_os = "macos",
+    all(windows, feature = "windows-call-audio")
+));
+
 /// The call's audio, opened for a live meeting and not started: the Others
 /// source for [`prepare`], or why there is none ([`call_audio`]).
+///
+/// **Off on Windows unless the `windows-call-audio` feature is on.** The
+/// platform crate can capture Windows' outputs, but the meetings interface
+/// stays Mac-first until that capture is checked on hardware, so a Windows
+/// build answers [`OpenError::Unsupported`] here without opening anything,
+/// as it did before the capture existed, and its meetings hear the
+/// microphone alone.
 pub fn open_call_audio() -> CallAudio {
+    if !HEARS_CALL_AUDIO {
+        return call_audio::<SystemAudio>(Err(OpenError::Unsupported));
+    }
     call_audio(SystemAudio::open(RING_SECONDS))
 }
 
@@ -269,13 +322,55 @@ pub struct SignalHealth {
 }
 
 /// How a live meeting is going.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LiveProgress {
     /// Audio heard since the meeting started: the longer of the two streams.
     pub heard_ms: u64,
     pub you: SignalHealth,
     /// `None` in a microphone-only meeting.
     pub others: Option<SignalHealth>,
+    /// Why the meeting stopped telling the voices in Others apart, once it
+    /// has; `None` while it still does, and when it never did.
+    pub separation_dropped: Option<SeparationDropped>,
+    /// Why the voices in Others are not told apart in this meeting at all,
+    /// when the speed check turned the session's separator down for live
+    /// meetings; `None` when they are, when there is no Others side, and
+    /// when no separator is installed. Known as the meeting is prepared,
+    /// and the same in every report.
+    pub live_labels_off: Option<LiveLabelsOff>,
+    /// Why the meeting's sound stopped being kept on disk while the meeting
+    /// went on, once it has; `None` while it is kept, and in a meeting that
+    /// keeps none ([`Prepared::keeping_pieces`]).
+    pub recording_stopped: Option<RecordingStopped>,
+    /// Whether the call's audio moved to another output and was followed at
+    /// least once in this meeting: the other side's source has rebuilt its
+    /// capture. Once true it stays true. Always false in a microphone-only
+    /// meeting.
+    pub call_audio_moved: bool,
+}
+
+/// Why a meeting gave up telling the voices in Others apart: in a live
+/// meeting, before it ended; in a recording heard again
+/// ([`crate::meeting::transcribe_streams`]) or a file, at all. Typed, never
+/// words: an app turns it into its own wording.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeparationDropped {
+    /// More than the backlog's worth of the call waited for it, mid-meeting.
+    FellBehind,
+    /// At the end, it had not taken the last of the call and closed within
+    /// the wait.
+    SlowToFinish,
+    /// The separator failed after it had told a voice apart: a feed or its
+    /// finish gave an error, or its worker stopped unexpectedly. Not this
+    /// computer being slow.
+    Failed,
+    /// The separator failed before it told any voice apart: in a live
+    /// meeting, it could not open, or failed on the way before any, and no
+    /// voice was ever placed. In a recording heard again
+    /// ([`crate::meeting::transcribe_streams`]) it means only that the
+    /// separator could not open; a failure on the way there is [`Self::Failed`].
+    /// The app's rule that such a pass is heard only once depends on this.
+    FailedBeforeAnyVoice,
 }
 
 /// A live meeting ready to record: its sources opened and not started, and
@@ -289,6 +384,12 @@ pub struct Prepared<'t> {
     another: Option<Box<dyn SttEngine>>,
     plan: Instances,
     committed: Committed,
+    /// Tells the voices in Others apart, when the tools have a separator
+    /// and the meeting has an Others side.
+    separation: Option<Box<dyn SeparatorStream>>,
+    /// Where each stream's sound is kept in pieces as it is heard, when the
+    /// caller asked for it ([`Prepared::keeping_pieces`]).
+    pieces: Option<Recording>,
 }
 
 /// Which of a meeting's two streams.
@@ -315,6 +416,19 @@ struct CommittedSoFar {
     others: Vec<Transcript>,
     named_speakers: bool,
     heard_ms: u64,
+    /// The latest snapshot of who spoke when in Others' audio. `None` until
+    /// the first, and after [`Committed::stop_separating`].
+    separation: Option<Separation>,
+    /// Separation gave up for this meeting: no snapshot is kept again.
+    separation_off: bool,
+    /// Why, when it gave up because it could not keep up.
+    separation_dropped: Option<SeparationDropped>,
+    /// Why it never had a separator to give up: see
+    /// [`LiveProgress::live_labels_off`].
+    live_labels_off: Option<LiveLabelsOff>,
+    /// Counts each change to what [`Committed::meeting`] gives, but for the
+    /// audio heard: see [`Committed::generation`].
+    generation: u64,
 }
 
 impl Committed {
@@ -339,7 +453,102 @@ impl Committed {
         };
         if finals.len() > kept.len() {
             kept.extend_from_slice(&finals[kept.len()..]);
+            so_far.generation += 1;
         }
+    }
+
+    /// Keep the latest snapshot of who spoke when in Others' audio. Ignored
+    /// once separation has been given up.
+    fn note_separation(&self, separation: Separation) {
+        let mut so_far = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if !so_far.separation_off {
+            so_far.separation = Some(separation);
+            so_far.generation += 1;
+        }
+    }
+
+    /// Give up separating for this meeting: the voices are unavailable, and
+    /// the words are unchanged.
+    fn stop_separating(&self) {
+        let mut so_far = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        so_far.separation_off = true;
+        if so_far.separation.take().is_some() {
+            so_far.generation += 1;
+        }
+    }
+
+    /// Give up separating, because the separator could not keep up or
+    /// failed, and keep why for [`LiveProgress::separation_dropped`]. The
+    /// first reason stands.
+    /// A failure before any snapshot told a voice apart is
+    /// [`SeparationDropped::FailedBeforeAnyVoice`].
+    fn drop_separation(&self, why: SeparationDropped) {
+        let so_far = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let any_voice = so_far
+            .separation
+            .as_ref()
+            .is_some_and(|separation| !separation.turns.is_empty());
+        let why = match why {
+            SeparationDropped::Failed if !any_voice => SeparationDropped::FailedBeforeAnyVoice,
+            other => other,
+        };
+        drop(so_far);
+        self.stop_separating();
+        let mut so_far = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        so_far.separation_dropped.get_or_insert(why);
+    }
+
+    /// Keep why the speed check kept the separator from this meeting.
+    fn labels_off(&self, why: LiveLabelsOff) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .live_labels_off = Some(why);
+    }
+
+    fn live_labels_off(&self) -> Option<LiveLabelsOff> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .live_labels_off
+    }
+
+    fn separation_dropped(&self) -> Option<SeparationDropped> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .separation_dropped
+    }
+
+    fn separating(&self) -> bool {
+        !self
+            .inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .separation_off
+    }
+
+    /// The voice of each of `turns`, parallel to it, from the latest
+    /// snapshot; empty when there is none.
+    fn voices(&self, turns: &[Turn]) -> Vec<Option<u8>> {
+        let so_far = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        so_far
+            .separation
+            .as_ref()
+            .map(|separation| meeting::voices_for(turns, Some(OTHERS), separation))
+            .unwrap_or_default()
+    }
+
+    /// A number that changes whenever the turns or voices
+    /// [`Committed::meeting`] would give change: on each new commit and
+    /// each separation snapshot, kept or given up. Read without assembling
+    /// anything, so a caller can skip [`Committed::meeting`] while it stays
+    /// the same. The audio heard alone does not change it.
+    pub fn generation(&self) -> u64 {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .generation
     }
 
     /// The meeting as committed so far, turned into turns exactly as the
@@ -347,30 +556,25 @@ impl Committed {
     pub fn meeting(&self) -> Option<MeetingTranscript> {
         let so_far = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let named = so_far.named_speakers;
-        let turns = assemble(
+        let turns = meeting::assemble(
             &self.pipeline,
             &so_far.you,
             named.then_some(&so_far.others[..]),
         );
+        // Placed afresh against the latest snapshot every time: a turn left
+        // unplaced by an earlier snapshot may be covered by a later one.
+        let voices = so_far
+            .separation
+            .as_ref()
+            .map(|separation| meeting::voices_for(&turns, Some(OTHERS), separation))
+            .unwrap_or_default();
         (!turns.is_empty()).then(|| MeetingTranscript {
+            voices,
             turns,
             named_speakers: named,
             audio_ms: Some(so_far.heard_ms),
         })
     }
-}
-
-/// The two streams' committed transcripts as one meeting's turns, in
-/// meeting order. `others` is `None` in a microphone-only meeting, whose
-/// turns name no speaker.
-fn assemble(pipeline: &Pipeline, you: &[Transcript], others: Option<&[Transcript]>) -> Vec<Turn> {
-    let mut turns = meeting::turns(pipeline, you, others.is_some().then_some(YOU));
-    if let Some(others) = others {
-        turns.extend(meeting::turns(pipeline, others, Some(OTHERS)));
-    }
-    // Stable, so at the same moment You comes before Others every time.
-    turns.sort_by_key(|turn| (turn.start_ms, turn.end_ms));
-    turns
 }
 
 /// Get a live meeting ready to hear `you` and, when there is one, `others`:
@@ -396,6 +600,29 @@ pub fn prepare<'t>(
         None
     };
     let committed = Committed::new(Arc::clone(&tools.pipeline), plan.others.is_some());
+    // A separator that cannot open costs the voices and nothing else, and
+    // is said as failed; one the speed check turned down is said with the
+    // check's reason. Asked only with an Others side, so a microphone-only
+    // meeting never loads or checks one.
+    let separation = others
+        .as_ref()
+        .and_then(|_| match tools.live_separator() {
+            Ok(separator) => Some(separator),
+            Err(why) => {
+                if let Some(why) = why {
+                    committed.labels_off(why);
+                }
+                None
+            }
+        })
+        .and_then(|separator| match separator.stream() {
+            Ok(stream) => Some(stream),
+            Err(error) => {
+                tracing::info!(%error, "speakers will not be told apart in this meeting");
+                committed.drop_separation(SeparationDropped::Failed);
+                None
+            }
+        });
     Ok(Prepared {
         tools,
         you,
@@ -403,10 +630,25 @@ pub fn prepare<'t>(
         another,
         plan,
         committed,
+        separation,
+        pieces: None,
     })
 }
 
 impl Prepared<'_> {
+    /// Keep each stream's sound in `recording` as it is heard: every
+    /// sample the engine is given, from the meeting's sample 0, so a crash
+    /// keeps what was said ([`crate::recording`]). The recording is closed
+    /// once the meeting ends, however it ends, and what becomes of it then
+    /// is the caller's to say. A recording that cannot write stops keeping
+    /// pieces and says why ([`LiveProgress::recording_stopped`]); the
+    /// meeting goes on. Without this, no sound is kept.
+    #[must_use]
+    pub fn keeping_pieces(mut self, recording: Recording) -> Self {
+        self.pieces = Some(recording);
+        self
+    }
+
     /// What this meeting has committed so far, for another thread to read
     /// while [`Prepared::record`] runs. Taken before `record`, which
     /// consumes the meeting.
@@ -478,7 +720,12 @@ impl Prepared<'_> {
             another,
             plan,
             committed,
+            separation,
+            pieces,
         } = self;
+        // Closed however the meeting ends, a panic included, so every piece
+        // has its sizes put right before the caller decides what to do with it.
+        let _closing = pieces.as_ref().map(ClosedAtEnd);
         if ending.cancelled() {
             return Err(Error::Stopped);
         }
@@ -505,14 +752,23 @@ impl Prepared<'_> {
         let started = start_together(you.as_mut(), others.as_mut().map(|(source, _)| source))?;
         tracing::info!("live meeting started");
         hear_both(
-            tools,
+            separation,
             (you, you_stream),
             others,
             started,
             on_progress,
             ending,
-            &committed,
+            (&committed, pieces.as_ref()),
         )
+    }
+}
+
+/// Closes a meeting's recording when the meeting ends, however it ends.
+struct ClosedAtEnd<'a>(&'a Recording);
+
+impl Drop for ClosedAtEnd<'_> {
+    fn drop(&mut self) {
+        self.0.close();
     }
 }
 
@@ -550,21 +806,45 @@ type SourceAndStream<'e> = (Box<dyn Source>, Box<dyn SttStream + 'e>);
 /// Hear both streams from `started` until the meeting ends, and put what
 /// they committed together as the meeting. See [`Prepared::record`].
 fn hear_both(
-    tools: &MeetingTools,
+    separation: Option<Box<dyn SeparatorStream>>,
     (you, you_stream): SourceAndStream<'_>,
     others: Option<SourceAndStream<'_>>,
     started: Instant,
     on_progress: &mut dyn FnMut(LiveProgress),
     ending: &Ending,
-    committed: &Committed,
+    (committed, pieces): (&Committed, Option<&Recording>),
 ) -> Result<LiveMeeting> {
     let named_speakers = others.is_some();
     let failed = AtomicBool::new(false);
+    // Separation runs on a thread of its own, fed by a bounded channel from
+    // the Others thread: never on the audio callback, and never able to hold
+    // the record loop.
+    let (tap, finished) = match separation {
+        Some(stream) => {
+            let (tx, rx) = sync_channel(SEPARATION_BACKLOG);
+            let (done, finished) = sync_channel(1);
+            let kept = committed.clone();
+            std::thread::spawn(move || {
+                separate(stream, &rx, &kept);
+                // A panic never gets here, and the dropped sender says so.
+                let _ = done.send(());
+            });
+            (
+                Some(SeparationTap::new(tx, committed.clone())),
+                Some(finished),
+            )
+        }
+        None => (None, None),
+    };
     let (you_heard, others_heard) = (Heard::default(), Heard::default());
     let progress = || LiveProgress {
         heard_ms: you_heard.heard_ms().max(others_heard.heard_ms()),
         you: you_heard.health(started),
         others: named_speakers.then(|| others_heard.health(started)),
+        separation_dropped: committed.separation_dropped(),
+        live_labels_off: committed.live_labels_off(),
+        recording_stopped: pieces.and_then(Recording::stopped),
+        call_audio_moved: others_heard.rebuilt(),
     };
 
     // A thread per stream, because a push can block: a piece is transcribed
@@ -580,6 +860,8 @@ fn hear_both(
                 heard: &you_heard,
                 committed,
                 side: Side::You,
+                tap: None,
+                pieces: pieces.map(|p| p.tap(recording::Stream::You)),
             };
             scope.spawn(move || hear(you, you_stream, tally, ending, failed, started))
         };
@@ -589,6 +871,8 @@ fn hear_both(
                 heard: &others_heard,
                 committed,
                 side: Side::Others,
+                tap,
+                pieces: pieces.map(|p| p.tap(recording::Stream::Others)),
             };
             scope.spawn(move || hear(source, stream, tally, ending, failed, started))
         });
@@ -617,27 +901,57 @@ fn hear_both(
         heard
     });
     on_progress(progress());
-
     if ending.cancelled() {
+        committed.stop_separating();
         return Err(Error::Stopped);
+    }
+    // The tap went with the Others thread, so the worker has its last audio.
+    // Wait a little for its closing snapshot; a worker still busy after that
+    // (a backlog, or a model that is slow to close) is let go of and the
+    // meeting is delivered without voices. A cancel keeps nothing, so waits
+    // for nothing.
+    if let Some(finished) = finished {
+        match finished.recv_timeout(SEPARATION_WAIT) {
+            Ok(()) => {}
+            // The worker is gone without a word: it panicked. Nothing fell
+            // behind; the separator failed.
+            Err(RecvTimeoutError::Disconnected) => {
+                tracing::warn!(
+                    "the speaker separator stopped unexpectedly; no voices in this meeting"
+                );
+                committed.drop_separation(SeparationDropped::Failed);
+                on_progress(progress());
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                tracing::info!(
+                    "the speaker separator did not finish in time; no voices in this meeting"
+                );
+                committed.drop_separation(SeparationDropped::SlowToFinish);
+                on_progress(progress());
+            }
+        }
     }
     let ended_early = first_failure(&mut you_heard_out, others_heard_out.as_mut());
 
-    let turns = assemble(
-        &tools.pipeline,
+    let turns = meeting::assemble(
+        &committed.pipeline,
         &you_heard_out.finals,
         others_heard_out.as_ref().map(|others| &others.finals[..]),
     );
     if turns.is_empty() {
         return Err(ended_early.unwrap_or(Error::NothingHeard));
     }
+    let voices = committed.voices(&turns);
     Ok(LiveMeeting {
         meeting: MeetingTranscript {
+            voices,
             turns,
             named_speakers,
             audio_ms: Some(progress().heard_ms),
         },
         ended_early,
+        separation_dropped: committed.separation_dropped(),
+        live_labels_off: committed.live_labels_off(),
     })
 }
 
@@ -653,6 +967,13 @@ pub struct LiveMeeting {
     /// still fail, and that failure is here. Either way `meeting` holds
     /// everything heard.
     pub ended_early: Option<Error>,
+    /// Why the voices in Others stopped being told apart before the meeting
+    /// ended, the last reason [`LiveProgress::separation_dropped`] gave;
+    /// `None` when they never were, and when they were to the end.
+    pub separation_dropped: Option<SeparationDropped>,
+    /// Why they were never told apart live although a separator is
+    /// installed: [`LiveProgress::live_labels_off`].
+    pub live_labels_off: Option<LiveLabelsOff>,
 }
 
 /// The error that ended the meeting early, if one did: the stream that
@@ -731,8 +1052,13 @@ fn stream_kind(caps: &EngineCaps) -> StreamKind {
     }
 }
 
-/// A stream on `engine`, of the kind [`stream_kind`] picks.
-fn open<'a>(engine: &'a dyn SttEngine, tools: &MeetingTools) -> Result<Box<dyn SttStream + 'a>> {
+/// A stream on `engine`, of the kind [`stream_kind`] picks: a live
+/// meeting's, and a meeting heard again from its pieces
+/// ([`meeting::transcribe_streams`]).
+pub(crate) fn open<'a>(
+    engine: &'a dyn SttEngine,
+    tools: &MeetingTools,
+) -> Result<Box<dyn SttStream + 'a>> {
     Ok(match stream_kind(&engine.caps()) {
         // An engine that endpoints for itself but cannot stream (none that a
         // meeting borrows today) is cut into pieces here too: open_stream
@@ -765,12 +1091,15 @@ struct Heard {
     /// Wall milliseconds from the meeting's start to the last poll that
     /// brought a sample that is not exactly zero, or [`Heard::NO_SIGNAL`].
     last_signal_ms: AtomicU64,
+    /// The most rebuilds the source has reported: see [`Source::rebuilds`].
+    rebuilds: AtomicU64,
 }
 
 impl Default for Heard {
     fn default() -> Self {
         Self {
             samples: AtomicU64::new(0),
+            rebuilds: AtomicU64::new(0),
             last_signal_ms: AtomicU64::new(Self::NO_SIGNAL),
         }
     }
@@ -786,6 +1115,17 @@ impl Heard {
             self.last_signal_ms
                 .store(elapsed_ms(started), Ordering::Relaxed);
         }
+    }
+
+    /// Keep the source's count of rebuilds. It only goes up, so a lower one
+    /// is ignored and a rebuild, once seen, stays seen.
+    fn note_rebuilds(&self, rebuilds: u64) {
+        self.rebuilds.fetch_max(rebuilds, Ordering::Relaxed);
+    }
+
+    /// Whether the source has rebuilt its capture at least once.
+    fn rebuilt(&self) -> bool {
+        self.rebuilds.load(Ordering::Relaxed) > 0
     }
 
     fn heard_ms(&self) -> u64 {
@@ -879,11 +1219,16 @@ fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
 
 /// Where one stream counts what it heard, and keeps what it committed
 /// within another thread's reach ([`Committed`]).
-#[derive(Clone, Copy)]
 struct Tally<'a> {
     heard: &'a Heard,
     committed: &'a Committed,
     side: Side,
+    /// Where Others' audio goes to be separated; `None` for You, and for
+    /// a meeting with no separator.
+    tap: Option<SeparationTap>,
+    /// Where this stream's sound is kept on disk; `None` in a meeting that
+    /// keeps none.
+    pieces: Option<Tap>,
 }
 
 /// Hear until a stop, a cancel, a failure here, or the other stream's
@@ -896,6 +1241,8 @@ fn hear_until_ended(
         heard,
         committed,
         side,
+        mut tap,
+        mut pieces,
     }: Tally<'_>,
     ending: &Ending,
     failed: &AtomicBool,
@@ -916,6 +1263,14 @@ fn hear_until_ended(
         // A source may put audio in `samples` and fail on the same poll, as
         // the microphone does; that audio is heard before the failure counts.
         let polled = source.poll_into(&mut samples);
+        heard.note_rebuilds(source.rebuilds());
+        if let Some(tap) = tap.as_mut() {
+            tap.send(&samples);
+        }
+        // Exactly what is fed, zeros and all: the sample count is the clock.
+        if let Some(pieces) = pieces.as_mut() {
+            pieces.write(&samples);
+        }
         let fed = feed(stream.as_mut(), &samples, heard, started, &mut out.finals);
         keep(out);
         if let Err(error) = polled.and(fed) {
@@ -937,6 +1292,14 @@ fn hear_until_ended(
     // here counts only if nothing failed before it; `fail` keeps the first.
     samples.clear();
     let tail = source.finish_into(&mut samples);
+    if let Some(mut tap) = tap.take() {
+        tap.send(&samples);
+        // Dropped here: the worker finishes once it has what was sent.
+        tap.flush();
+    }
+    if let Some(pieces) = pieces.as_mut() {
+        pieces.write(&samples);
+    }
     let fed = feed(stream.as_mut(), &samples, heard, started, &mut out.finals);
     if let Err(error) = tail.and(fed) {
         out.fail(error, failed);
@@ -949,6 +1312,132 @@ fn hear_until_ended(
         Err(error) => out.fail(error.into(), failed),
     }
     keep(out);
+}
+
+/// How much audio is sent to the separator at a time: one second.
+const SEPARATION_BATCH: usize = SAMPLE_RATE as usize;
+
+/// How many batches may wait for the separator: ten seconds of audio (about
+/// 640 KB). A separator further behind than that is dropped for the meeting
+/// rather than waited for or let grow without end. Short on purpose: the
+/// three-second check at load can understate a computer's steady cost by up
+/// to about twelve times (a desktop CPU measured 0.125 on the check and 1.47
+/// on real speech), so one that passes may still run at 0.7 of real time or
+/// slower, and a short backlog drops it early instead of half a minute in.
+const SEPARATION_BACKLOG: usize = 10;
+
+/// How long the end of a meeting waits for the separator to take its last
+/// audio and close. Past it the meeting is delivered without voices.
+const SEPARATION_WAIT: Duration = Duration::from_secs(2);
+
+/// Others' audio on its way to the separator thread, a second at a time,
+/// held by the thread that reads Others. Sending never blocks: a full
+/// channel means the separator cannot keep up, and separating stops for the
+/// meeting.
+struct SeparationTap {
+    tx: Option<SyncSender<Vec<f32>>>,
+    pending: Vec<f32>,
+    committed: Committed,
+}
+
+impl SeparationTap {
+    fn new(tx: SyncSender<Vec<f32>>, committed: Committed) -> Self {
+        Self {
+            tx: Some(tx),
+            pending: Vec::with_capacity(SEPARATION_BATCH),
+            committed,
+        }
+    }
+
+    /// Queue `samples`, whole batches only; the rest waits for more.
+    fn send(&mut self, samples: &[f32]) {
+        if self.tx.is_none() {
+            return;
+        }
+        self.pending.extend_from_slice(samples);
+        while self.pending.len() >= SEPARATION_BATCH {
+            let batch: Vec<f32> = self.pending.drain(..SEPARATION_BATCH).collect();
+            self.queue(batch);
+        }
+    }
+
+    /// Queue what is left, a partial second, and close the channel.
+    fn flush(&mut self) {
+        let rest = std::mem::take(&mut self.pending);
+        if !rest.is_empty() {
+            if let Some(tx) = self.tx.as_ref() {
+                // Only the tail is lost when it does not fit: the voices so
+                // far stand, and the stream is still closed.
+                if tx.try_send(rest).is_err() {
+                    tracing::info!("the speaker separator could not take the last of the audio");
+                }
+            }
+        }
+        self.tx = None;
+    }
+
+    fn queue(&mut self, batch: Vec<f32>) {
+        let Some(tx) = self.tx.as_ref() else { return };
+        match tx.try_send(batch) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => {
+                tracing::info!("the speaker separator fell behind; no voices in this meeting");
+                self.committed
+                    .drop_separation(SeparationDropped::FellBehind);
+                self.give_up();
+            }
+            // The worker is gone: it ended on an error of its own, and
+            // said so, or it panicked, which only this says while the call
+            // goes on. The first reason stands.
+            Err(TrySendError::Disconnected(_)) => {
+                if self.committed.separating() {
+                    tracing::warn!(
+                        "the speaker separator stopped unexpectedly; no voices in this meeting"
+                    );
+                    self.committed.drop_separation(SeparationDropped::Failed);
+                }
+                self.give_up();
+            }
+        }
+    }
+
+    fn give_up(&mut self) {
+        self.tx = None;
+        self.pending = Vec::new();
+    }
+}
+
+/// The separator thread: feed it what arrives, keep each snapshot, and close
+/// it when the audio ends. Ends early, dropping the stream, when separation
+/// has been given up or the stream fails.
+fn separate(
+    mut stream: Box<dyn SeparatorStream>,
+    audio: &Receiver<Vec<f32>>,
+    committed: &Committed,
+) {
+    for batch in audio {
+        if !committed.separating() {
+            return;
+        }
+        match stream.feed(&batch) {
+            Ok(snapshot) => committed.note_separation(snapshot),
+            Err(error) => {
+                tracing::info!(%error, "the speaker separator failed; no voices in this meeting");
+                committed.drop_separation(SeparationDropped::Failed);
+                return;
+            }
+        }
+    }
+    if !committed.separating() {
+        return;
+    }
+    match stream.finish() {
+        Ok(closing) => committed.note_separation(closing),
+        Err(error) => {
+            tracing::info!(%error, "the speaker separator failed; no voices in this meeting");
+            committed.drop_separation(SeparationDropped::Failed);
+        }
+    }
 }
 
 /// Push `samples` a chunk at a time and keep what the engine committed. Only
@@ -1311,6 +1800,9 @@ mod tests {
         fn finish_into(self: Box<Self>, out: &mut Vec<f32>) -> Result<usize> {
             self.inner.finish_into(out)
         }
+        fn rebuilds(&self) -> u64 {
+            self.inner.rebuilds()
+        }
     }
 
     /// Prepare the meeting and record it, as a caller does, with every
@@ -1379,9 +1871,944 @@ mod tests {
             meeting.turns
         );
         assert!(meeting.named_speakers);
+        assert!(meeting.voices.is_empty(), "no separator, no voices");
         assert_eq!(meeting.audio_ms, Some(10_000), "the longer stream");
         // Finished as a file meeting's turns are: Tier 0 capitalised it.
         assert!(meeting.turns.iter().all(|t| t.text.starts_with("We ship")));
+    }
+
+    fn turn_of(slot: u8, start_ms: u64, end_ms: u64) -> macalla_core::speakers::SpeakerTurn {
+        macalla_core::speakers::SpeakerTurn {
+            slot,
+            start_ms,
+            end_ms,
+        }
+    }
+
+    #[test]
+    fn others_get_voices_and_an_early_unplaced_turn_is_filled_by_a_later_snapshot() {
+        use crate::separation_fake::FakeSeparator;
+        // Others speak at 1 s and 5 s. Until 3 s have been fed nothing is
+        // placed, then the first voice is heard (slot 6, starting before the
+        // first piece), and only the closing snapshot has the second (slot 1).
+        let fake = FakeSeparator::new(|fed_ms, finished| {
+            let mut turns = Vec::new();
+            if fed_ms >= 3_000 {
+                turns.push(turn_of(6, 900, 2_100));
+            }
+            if finished {
+                turns.push(turn_of(1, 4_900, 6_100));
+            }
+            macalla_core::speakers::Separation {
+                turns,
+                processed_ms: fed_ms,
+            }
+        });
+        let (streams, finishes) = (Arc::clone(&fake.streams), Arc::clone(&fake.finishes));
+        let tools = tools(
+            Says::new("we ship on friday", true),
+            OpenEngineFake::failing(),
+        )
+        .with_separator(Arc::new(fake));
+        let ending = Arc::new(Ending::new());
+        let drained = when_all_drained(&ending, 2, Ending::stop);
+        let you = Scripted::new(tones(8, &[3.0])).then(drained());
+        let others = Scripted::new(tones(8, &[1.0, 5.0])).then(drained());
+
+        let meeting = record(
+            &tools,
+            Box::new(you),
+            Some(Box::new(others)),
+            &mut |_| {},
+            &ending,
+        )
+        .unwrap()
+        .meeting;
+
+        assert_eq!(
+            speakers(&meeting),
+            [Some(OTHERS), Some(YOU), Some(OTHERS)],
+            "{:?}",
+            meeting.turns
+        );
+        // Numbered by who was heard first, You never placed.
+        assert_eq!(meeting.voices, [Some(1), None, Some(2)]);
+        assert_eq!(streams.load(Ordering::SeqCst), 1);
+        assert_eq!(finishes.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_microphone_only_meeting_never_opens_a_separator_stream() {
+        use crate::separation_fake::FakeSeparator;
+        let fake = FakeSeparator::new(|_, _| macalla_core::speakers::Separation::default());
+        let streams = Arc::clone(&fake.streams);
+        let tools = tools(Says::new("hello", true), OpenEngineFake::failing())
+            .with_separator(Arc::new(fake));
+        let ending = Arc::new(Ending::new());
+        let drained = when_all_drained(&ending, 1, Ending::stop);
+        let you = Scripted::new(tones(4, &[1.0])).then(drained());
+
+        let meeting = record(&tools, Box::new(you), None, &mut |_| {}, &ending)
+            .unwrap()
+            .meeting;
+
+        assert!(meeting.voices.is_empty());
+        assert_eq!(streams.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_separator_that_falls_behind_is_dropped_without_holding_the_meeting() {
+        use crate::separation_fake::FakeSeparator;
+        // Its first feed never returns (for eight seconds), so the backlog
+        // fills: 40 s of Others' audio is more than the channel holds.
+        let fake = FakeSeparator::new(|fed_ms, _| macalla_core::speakers::Separation {
+            turns: vec![turn_of(0, 0, 60_000)],
+            processed_ms: fed_ms,
+        });
+        fake.stuck.store(true, Ordering::SeqCst);
+        let (stuck, finishes) = (Arc::clone(&fake.stuck), Arc::clone(&fake.finishes));
+        let tools = tools(Says::new("hello", true), OpenEngineFake::failing())
+            .with_separator(Arc::new(fake));
+        let ending = Arc::new(Ending::new());
+        let drained = when_all_drained(&ending, 2, Ending::stop);
+        let you = Scripted::new(tones(2, &[0.5])).then(drained());
+        let others = Scripted::new(tones(40, &[1.0])).then(drained());
+
+        let began = Instant::now();
+        let meeting = record(
+            &tools,
+            Box::new(you),
+            Some(Box::new(others)),
+            &mut |_| {},
+            &ending,
+        )
+        .unwrap()
+        .meeting;
+        let took = began.elapsed();
+        stuck.store(false, Ordering::SeqCst);
+
+        assert!(
+            took < Duration::from_secs(5),
+            "the meeting waited: {took:?}"
+        );
+        assert!(meeting.voices.is_empty(), "{:?}", meeting.voices);
+        assert!(meeting
+            .turns
+            .iter()
+            .any(|t| t.speaker.as_deref() == Some(OTHERS)));
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(
+            finishes.load(Ordering::SeqCst),
+            0,
+            "a dropped stream is not finished"
+        );
+    }
+
+    /// Others' audio served a second and a half for each feed the separator
+    /// has begun, as fast as that allows: a separator at exactly 1.5 times
+    /// real time, whatever the test machine's timing. Serves freely once
+    /// separation has been given up, and its at-50-s hook says whether it was.
+    struct OneAndAHalf {
+        samples: Vec<f32>,
+        served: usize,
+        feeds: Arc<AtomicUsize>,
+        committed: Arc<Mutex<Option<Committed>>>,
+        separating_at_50_s: Arc<AtomicBool>,
+        dropped_at_50_s: Arc<Mutex<Option<SeparationDropped>>>,
+        drained: Option<Box<dyn FnOnce() + Send>>,
+    }
+
+    impl Source for OneAndAHalf {
+        fn start(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn poll_into(&mut self, out: &mut Vec<f32>) -> Result<usize> {
+            let separating = self
+                .committed
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_none_or(Committed::separating);
+            let allowed = (self.feeds.load(Ordering::SeqCst) + 1) * SAMPLE_RATE as usize * 3 / 2;
+            if separating && self.served >= allowed {
+                return Ok(0);
+            }
+            let end = (self.served + STREAM_CHUNK).min(self.samples.len());
+            out.extend_from_slice(&self.samples[self.served..end]);
+            let n = end - self.served;
+            if self.served < 50 * SAMPLE_RATE as usize && end >= 50 * SAMPLE_RATE as usize {
+                self.separating_at_50_s.store(separating, Ordering::SeqCst);
+                *self.dropped_at_50_s.lock().unwrap() = self
+                    .committed
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(Committed::separation_dropped);
+            }
+            self.served = end;
+            if self.served == self.samples.len() {
+                if let Some(drained) = self.drained.take() {
+                    drained();
+                }
+            }
+            Ok(n)
+        }
+        fn finish_into(self: Box<Self>, _out: &mut Vec<f32>) -> Result<usize> {
+            Ok(0)
+        }
+    }
+
+    #[test]
+    fn a_separator_at_one_and_a_half_times_real_time_is_dropped_early() {
+        use crate::separation_fake::FakeSeparator;
+        // The backlog grows by half a batch a feed, so a ten-batch cap is full
+        // about 30 s into the call. A thirty-batch cap would hold until about
+        // 90 s, so at 50 s it would still be separating.
+        let fake = FakeSeparator::new(|fed_ms, _| macalla_core::speakers::Separation {
+            turns: vec![turn_of(0, 0, 120_000)],
+            processed_ms: fed_ms,
+        })
+        .slow(Duration::from_millis(20));
+        let feeds = Arc::clone(&fake.feeds);
+        let tools = tools(Says::new("hello", true), OpenEngineFake::failing())
+            .with_separator(Arc::new(fake));
+        let ending = Arc::new(Ending::new());
+        let drained = when_all_drained(&ending, 2, Ending::stop);
+        let you = Scripted::new(tones(2, &[0.5])).then(drained());
+        let committed: Arc<Mutex<Option<Committed>>> = Arc::default();
+        let separating_at_50_s = Arc::new(AtomicBool::new(true));
+        let dropped_at_50_s: Arc<Mutex<Option<SeparationDropped>>> = Arc::default();
+        let others = OneAndAHalf {
+            samples: tones(55, &[1.0]),
+            served: 0,
+            feeds,
+            committed: Arc::clone(&committed),
+            separating_at_50_s: Arc::clone(&separating_at_50_s),
+            dropped_at_50_s: Arc::clone(&dropped_at_50_s),
+            drained: Some(drained()),
+        };
+
+        let prepared =
+            prepare(&tools, fresh(Box::new(you)), Some(fresh(Box::new(others)))).unwrap();
+        *committed.lock().unwrap() = Some(prepared.committed());
+        let mut seen = Vec::new();
+        let meeting = prepared
+            .record(&mut |p| seen.push(p.separation_dropped), &ending)
+            .unwrap()
+            .meeting;
+
+        assert!(
+            !separating_at_50_s.load(Ordering::SeqCst),
+            "still separating 50 s in"
+        );
+        assert!(meeting.voices.is_empty(), "{:?}", meeting.voices);
+        // Known while the meeting still runs, where every report reads it,
+        // and in the last report.
+        assert_eq!(
+            *dropped_at_50_s.lock().unwrap(),
+            Some(SeparationDropped::FellBehind)
+        );
+        assert_eq!(seen.last(), Some(&Some(SeparationDropped::FellBehind)));
+    }
+
+    #[test]
+    fn a_slow_separator_does_not_hold_the_end_of_the_meeting() {
+        use crate::separation_fake::FakeSeparator;
+        // Ten seconds of Others at half a second a feed is five seconds of
+        // work, still queued when the meeting stops.
+        let fake = FakeSeparator::new(|fed_ms, _| macalla_core::speakers::Separation {
+            turns: vec![turn_of(0, 0, 60_000)],
+            processed_ms: fed_ms,
+        })
+        .slow(Duration::from_millis(500));
+        let tools = tools(Says::new("hello", true), OpenEngineFake::failing())
+            .with_separator(Arc::new(fake));
+        let ending = Arc::new(Ending::new());
+        let drained = when_all_drained(&ending, 2, Ending::stop);
+        let you = Scripted::new(tones(2, &[0.5])).then(drained());
+        let others = Scripted::new(tones(10, &[1.0])).then(drained());
+
+        let mut last = None;
+        let began = Instant::now();
+        let heard = record(
+            &tools,
+            Box::new(you),
+            Some(Box::new(others)),
+            &mut |p| last = Some(p),
+            &ending,
+        )
+        .unwrap();
+        let meeting = heard.meeting;
+
+        assert!(
+            began.elapsed() < Duration::from_millis(3_500),
+            "{:?}",
+            began.elapsed()
+        );
+        assert_eq!(
+            last.and_then(|p: LiveProgress| p.separation_dropped),
+            Some(SeparationDropped::SlowToFinish),
+            "the end said it was let go of"
+        );
+        assert_eq!(
+            heard.separation_dropped,
+            Some(SeparationDropped::SlowToFinish),
+            "and so does the meeting it ended as"
+        );
+        assert!(meeting.voices.is_empty(), "given up on, not half placed");
+        assert!(meeting
+            .turns
+            .iter()
+            .any(|t| t.speaker.as_deref() == Some(OTHERS)));
+    }
+
+    /// `tools` whose session separator is `fake` under the model path `key`,
+    /// counting its loads.
+    /// Its check is timed by the wall clock when `timed`, for a slow fake;
+    /// otherwise it reads no time and the fake fits.
+    fn with_session_separator(
+        key: &str,
+        mut tools: MeetingTools,
+        fake: crate::separation_fake::FakeSeparator,
+        timed: bool,
+    ) -> (MeetingTools, Arc<AtomicUsize>) {
+        let loads = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&loads);
+        let fake: Arc<dyn macalla_core::speakers::SpeakerSeparator> = Arc::new(fake);
+        let load = move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Some(Arc::clone(&fake))
+        };
+        tools.separators = Arc::new(if timed {
+            crate::separation::Separators::keyed_timed(key, load)
+        } else {
+            crate::separation::Separators::keyed(key, load)
+        });
+        (tools, loads)
+    }
+
+    /// Others' audio, a second at a time, that waits after the second
+    /// second for the separator's worker to die (`died`), then a moment more
+    /// for its channel to close, before it serves the rest. As it runs dry
+    /// it keeps what the meeting said of the voices then (`at_end`).
+    struct WaitsForTheWorker {
+        samples: Vec<f32>,
+        served: usize,
+        died: Arc<AtomicBool>,
+        seen_dead: Option<Instant>,
+        committed: Arc<Mutex<Option<Committed>>>,
+        at_end: Arc<Mutex<Option<Option<SeparationDropped>>>>,
+        drained: Option<Box<dyn FnOnce() + Send>>,
+    }
+
+    impl Source for WaitsForTheWorker {
+        fn start(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn poll_into(&mut self, out: &mut Vec<f32>) -> Result<usize> {
+            let second = SAMPLE_RATE as usize;
+            if self.served >= 2 * second {
+                if !self.died.load(Ordering::SeqCst) {
+                    return Ok(0);
+                }
+                let seen = *self.seen_dead.get_or_insert_with(Instant::now);
+                if seen.elapsed() < Duration::from_millis(200) {
+                    return Ok(0);
+                }
+            }
+            if self.served == self.samples.len() {
+                return Ok(0);
+            }
+            let end = (self.served + second).min(self.samples.len());
+            out.extend_from_slice(&self.samples[self.served..end]);
+            let n = end - self.served;
+            self.served = end;
+            if self.served == self.samples.len() {
+                *self.at_end.lock().unwrap() = Some(
+                    self.committed
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .and_then(Committed::separation_dropped),
+                );
+                if let Some(drained) = self.drained.take() {
+                    drained();
+                }
+            }
+            Ok(n)
+        }
+        fn finish_into(self: Box<Self>, _out: &mut Vec<f32>) -> Result<usize> {
+            Ok(0)
+        }
+    }
+
+    #[test]
+    fn a_separator_whose_worker_dies_mid_call_is_said_to_have_failed_while_the_call_goes_on() {
+        struct DiesOnTheSecond(Arc<AtomicBool>);
+        struct DiesStream {
+            feeds: usize,
+            died: Arc<AtomicBool>,
+        }
+        impl SeparatorStream for DiesStream {
+            fn feed(&mut self, _samples: &[f32]) -> macalla_core::Result<Separation> {
+                self.feeds += 1;
+                if self.feeds == 2 {
+                    self.died.store(true, Ordering::SeqCst);
+                    panic!("the separator's worker dies");
+                }
+                // The first second tells a voice apart.
+                Ok(Separation {
+                    turns: vec![turn_of(0, 0, 1_000)],
+                    processed_ms: 1_000,
+                })
+            }
+            fn finish(self: Box<Self>) -> macalla_core::Result<Separation> {
+                Ok(Separation::default())
+            }
+        }
+        impl macalla_core::speakers::SpeakerSeparator for DiesOnTheSecond {
+            fn id(&self) -> &'static str {
+                "dies-on-the-second"
+            }
+            fn max_speakers(&self) -> u8 {
+                2
+            }
+            fn stream(&self) -> macalla_core::Result<Box<dyn SeparatorStream>> {
+                Ok(Box::new(DiesStream {
+                    feeds: 0,
+                    died: Arc::clone(&self.0),
+                }))
+            }
+        }
+        let died = Arc::new(AtomicBool::new(false));
+        let tools = tools(Says::new("hello", true), OpenEngineFake::failing())
+            .with_separator(Arc::new(DiesOnTheSecond(Arc::clone(&died))));
+        let ending = Arc::new(Ending::new());
+        let drained = when_all_drained(&ending, 2, Ending::stop);
+        let you = Scripted::new(tones(2, &[0.5])).then(drained());
+        let committed: Arc<Mutex<Option<Committed>>> = Arc::default();
+        let at_end: Arc<Mutex<Option<Option<SeparationDropped>>>> = Arc::default();
+        let others = WaitsForTheWorker {
+            samples: tones(6, &[1.0]),
+            served: 0,
+            died,
+            seen_dead: None,
+            committed: Arc::clone(&committed),
+            at_end: Arc::clone(&at_end),
+            drained: Some(drained()),
+        };
+
+        let prepared =
+            prepare(&tools, fresh(Box::new(you)), Some(fresh(Box::new(others)))).unwrap();
+        *committed.lock().unwrap() = Some(prepared.committed());
+        let heard = prepared.record(&mut |_| {}, &ending).unwrap();
+
+        assert_eq!(
+            *at_end.lock().unwrap(),
+            Some(Some(SeparationDropped::Failed)),
+            "said while the call still ran, not only at its end"
+        );
+        assert_eq!(heard.separation_dropped, Some(SeparationDropped::Failed));
+    }
+
+    #[test]
+    fn a_separator_whose_worker_dies_at_once_is_said_to_have_failed_before_any_voice() {
+        struct Dies;
+        struct DyingStream;
+        impl SeparatorStream for DyingStream {
+            fn feed(&mut self, _samples: &[f32]) -> macalla_core::Result<Separation> {
+                panic!("the separator's worker dies");
+            }
+            fn finish(self: Box<Self>) -> macalla_core::Result<Separation> {
+                panic!("the separator's worker dies");
+            }
+        }
+        impl macalla_core::speakers::SpeakerSeparator for Dies {
+            fn id(&self) -> &'static str {
+                "dies"
+            }
+            fn max_speakers(&self) -> u8 {
+                2
+            }
+            fn stream(&self) -> macalla_core::Result<Box<dyn SeparatorStream>> {
+                Ok(Box::new(DyingStream))
+            }
+        }
+        let tools = tools(Says::new("hello", true), OpenEngineFake::failing())
+            .with_separator(Arc::new(Dies));
+        let ending = Arc::new(Ending::new());
+        let drained = when_all_drained(&ending, 2, Ending::stop);
+        let you = Scripted::new(tones(2, &[0.5])).then(drained());
+        let others = Scripted::new(tones(4, &[1.0])).then(drained());
+        let mut seen = Vec::new();
+
+        let heard = record(
+            &tools,
+            Box::new(you),
+            Some(Box::new(others)),
+            &mut |p| seen.push(p.separation_dropped),
+            &ending,
+        )
+        .unwrap();
+
+        assert!(
+            heard.meeting.voices.is_empty(),
+            "{:?}",
+            heard.meeting.voices
+        );
+        assert!(
+            !seen.contains(&Some(SeparationDropped::FellBehind))
+                && !seen.contains(&Some(SeparationDropped::SlowToFinish)),
+            "{seen:?}"
+        );
+        assert_eq!(
+            seen.last(),
+            Some(&Some(SeparationDropped::FailedBeforeAnyVoice))
+        );
+        assert_eq!(
+            heard.separation_dropped,
+            Some(SeparationDropped::FailedBeforeAnyVoice)
+        );
+    }
+
+    #[test]
+    fn a_separator_that_cannot_open_is_said_to_have_failed_before_any_voice() {
+        struct WontOpen;
+        impl macalla_core::speakers::SpeakerSeparator for WontOpen {
+            fn id(&self) -> &'static str {
+                "wont-open"
+            }
+            fn max_speakers(&self) -> u8 {
+                2
+            }
+            fn stream(&self) -> macalla_core::Result<Box<dyn SeparatorStream>> {
+                Err(macalla_core::Error::Unsupported {
+                    engine: "wont-open",
+                    what: "a stream",
+                })
+            }
+        }
+        let tools = tools(Says::new("hello", true), OpenEngineFake::failing())
+            .with_separator(Arc::new(WontOpen));
+        let ending = Arc::new(Ending::new());
+        let drained = when_all_drained(&ending, 2, Ending::stop);
+        let you = Scripted::new(tones(2, &[0.5])).then(drained());
+        let others = Scripted::new(tones(4, &[1.0])).then(drained());
+        let mut seen = Vec::new();
+
+        let heard = record(
+            &tools,
+            Box::new(you),
+            Some(Box::new(others)),
+            &mut |p| seen.push(p.separation_dropped),
+            &ending,
+        )
+        .unwrap();
+
+        assert!(
+            heard.meeting.voices.is_empty(),
+            "{:?}",
+            heard.meeting.voices
+        );
+        assert_eq!(
+            seen.last(),
+            Some(&Some(SeparationDropped::FailedBeforeAnyVoice))
+        );
+        assert_eq!(
+            heard.separation_dropped,
+            Some(SeparationDropped::FailedBeforeAnyVoice)
+        );
+    }
+
+    #[test]
+    fn a_separator_that_fails_mid_meeting_is_reported_as_failed() {
+        use crate::separation_fake::FakeSeparator;
+        let fake = FakeSeparator::new(|fed_ms, _| macalla_core::speakers::Separation {
+            turns: vec![turn_of(0, 0, 60_000)],
+            processed_ms: fed_ms,
+        })
+        .failing_from(2);
+        let tools = tools(Says::new("hello", true), OpenEngineFake::failing())
+            .with_separator(Arc::new(fake));
+        let ending = Arc::new(Ending::new());
+        let drained = when_all_drained(&ending, 2, Ending::stop);
+        let you = Scripted::new(tones(2, &[0.5])).then(drained());
+        let others = Scripted::new(tones(4, &[1.0])).then(drained());
+        let mut seen = Vec::new();
+
+        let heard = record(
+            &tools,
+            Box::new(you),
+            Some(Box::new(others)),
+            &mut |p| seen.push(p.separation_dropped),
+            &ending,
+        )
+        .unwrap();
+
+        assert!(
+            heard.meeting.voices.is_empty(),
+            "{:?}",
+            heard.meeting.voices
+        );
+        assert!(heard
+            .meeting
+            .turns
+            .iter()
+            .any(|t| t.speaker.as_deref() == Some(OTHERS)));
+        assert_eq!(seen.last(), Some(&Some(SeparationDropped::Failed)));
+        assert_eq!(heard.separation_dropped, Some(SeparationDropped::Failed));
+    }
+
+    #[test]
+    fn a_separator_that_fails_before_telling_a_voice_apart_is_said_so() {
+        use crate::separation_fake::FakeSeparator;
+        let fake = FakeSeparator::new(|fed_ms, _| macalla_core::speakers::Separation {
+            turns: vec![turn_of(0, 0, 60_000)],
+            processed_ms: fed_ms,
+        })
+        .failing();
+        let tools = tools(Says::new("hello", true), OpenEngineFake::failing())
+            .with_separator(Arc::new(fake));
+        let ending = Arc::new(Ending::new());
+        let drained = when_all_drained(&ending, 2, Ending::stop);
+        let you = Scripted::new(tones(2, &[0.5])).then(drained());
+        let others = Scripted::new(tones(4, &[1.0])).then(drained());
+        let mut seen = Vec::new();
+
+        let heard = record(
+            &tools,
+            Box::new(you),
+            Some(Box::new(others)),
+            &mut |p| seen.push(p.separation_dropped),
+            &ending,
+        )
+        .unwrap();
+
+        assert!(
+            heard.meeting.voices.is_empty(),
+            "{:?}",
+            heard.meeting.voices
+        );
+        assert!(heard
+            .meeting
+            .turns
+            .iter()
+            .any(|t| t.speaker.as_deref() == Some(OTHERS)));
+        assert_eq!(
+            seen.last(),
+            Some(&Some(SeparationDropped::FailedBeforeAnyVoice))
+        );
+        assert_eq!(
+            heard.separation_dropped,
+            Some(SeparationDropped::FailedBeforeAnyVoice)
+        );
+    }
+
+    #[test]
+    fn cancel_is_honoured_after_the_separator_loads() {
+        let ending = Arc::new(Ending::new());
+        let cancel = Arc::clone(&ending);
+        let mut tools = tools(Says::new("hello", true), OpenEngineFake::failing());
+        tools.separators = Arc::new(crate::separation::Separators::keyed(
+            "cancelled-while-loading",
+            move || {
+                // Discard pressed while the model loads: honoured once the
+                // load returns, before anything starts. Record's early return
+                // does this; the test pins it with a separator in the way.
+                cancel.cancel();
+                Some(Arc::new(crate::separation_fake::FakeSeparator::new(
+                    |_, _| Separation::default(),
+                )))
+            },
+        ));
+        let you = Scripted::new(tones(2, &[0.5]));
+        let others = Scripted::new(tones(2, &[0.5]));
+        let (you_polls, others_polls) = (Arc::clone(&you.polls), Arc::clone(&others.polls));
+
+        let prepared = prepare(&tools, Box::new(you), Some(Box::new(others))).unwrap();
+        let heard = prepared.record(&mut |_| {}, &ending);
+
+        assert!(matches!(heard, Err(Error::Stopped)), "{:?}", heard.err());
+        assert_eq!(you_polls.load(Ordering::SeqCst), 0);
+        assert_eq!(others_polls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_session_separator_too_slow_for_this_computer_leaves_others_as_others() {
+        use crate::separation_fake::FakeSeparator;
+        let fake = FakeSeparator::new(|fed_ms, _| macalla_core::speakers::Separation {
+            turns: vec![turn_of(0, 0, 60_000)],
+            processed_ms: fed_ms,
+        })
+        .slow(Duration::from_millis(700));
+        let streams = Arc::clone(&fake.streams);
+        let (tools, loads) = with_session_separator(
+            "live-too-slow",
+            tools(Says::new("hello", true), OpenEngineFake::failing()),
+            fake,
+            true,
+        );
+        let ending = Arc::new(Ending::new());
+        let drained = when_all_drained(&ending, 2, Ending::stop);
+        let you = Scripted::new(tones(2, &[0.5])).then(drained());
+        let others = Scripted::new(tones(4, &[1.0])).then(drained());
+
+        let meeting = record(
+            &tools,
+            Box::new(you),
+            Some(Box::new(others)),
+            &mut |_| {},
+            &ending,
+        )
+        .unwrap()
+        .meeting;
+
+        assert!(meeting.voices.is_empty(), "{:?}", meeting.voices);
+        assert!(meeting
+            .turns
+            .iter()
+            .any(|t| t.speaker.as_deref() == Some(OTHERS)));
+        assert_eq!(loads.load(Ordering::SeqCst), 1);
+        assert_eq!(streams.load(Ordering::SeqCst), 1, "the check's stream only");
+    }
+
+    /// A meeting whose session separator the speed check turned down says
+    /// why in every report and as it ends: too slow, with what it measured,
+    /// or a check that could not run. A microphone-only meeting asks for no
+    /// separator, so it has nothing to say.
+    #[test]
+    fn a_meeting_whose_separator_the_speed_check_turned_down_says_why() {
+        use crate::separation_fake::FakeSeparator;
+        struct WontStream;
+        impl macalla_core::speakers::SpeakerSeparator for WontStream {
+            fn id(&self) -> &'static str {
+                "wont-stream"
+            }
+            fn max_speakers(&self) -> u8 {
+                2
+            }
+            fn stream(&self) -> macalla_core::Result<Box<dyn SeparatorStream>> {
+                Err(macalla_core::Error::Unsupported {
+                    engine: "wont-stream",
+                    what: "a stream",
+                })
+            }
+        }
+        let slow = FakeSeparator::new(|fed_ms, _| macalla_core::speakers::Separation {
+            turns: vec![turn_of(0, 0, 60_000)],
+            processed_ms: fed_ms,
+        })
+        .slow(Duration::from_millis(700));
+        let (too_slow, _) = with_session_separator(
+            "live-labels-off-too-slow",
+            tools(Says::new("hello", true), OpenEngineFake::failing()),
+            slow,
+            true,
+        );
+        let mut check_failed = tools(Says::new("hello", true), OpenEngineFake::failing());
+        check_failed.separators = Arc::new(crate::separation::Separators::keyed(
+            "live-labels-off-check-failed",
+            || Some(Arc::new(WontStream)),
+        ));
+        let run = |tools: &MeetingTools, with_others: bool| {
+            let ending = Arc::new(Ending::new());
+            let drained = when_all_drained(&ending, 1 + usize::from(with_others), Ending::stop);
+            let you = Scripted::new(tones(2, &[0.5])).then(drained());
+            let others: Option<Box<dyn Source>> =
+                with_others.then(|| Box::new(Scripted::new(tones(2, &[1.0])).then(drained())) as _);
+            let mut seen = Vec::new();
+            let heard = record(
+                tools,
+                Box::new(you),
+                others,
+                &mut |p| seen.push(p.live_labels_off),
+                &ending,
+            )
+            .unwrap();
+            assert!(!seen.is_empty());
+            assert!(seen.iter().all(|s| *s == heard.live_labels_off), "{seen:?}");
+            assert_eq!(
+                heard.separation_dropped, None,
+                "never dropped: never had one"
+            );
+            heard.live_labels_off
+        };
+
+        let Some(LiveLabelsOff::TooSlow { rtf }) = run(&too_slow, true) else {
+            panic!("too slow");
+        };
+        assert!(rtf > crate::separation::LIVE_SEPARATION_MAX_RTF, "{rtf}");
+        assert_eq!(run(&check_failed, true), Some(LiveLabelsOff::CheckFailed));
+        assert_eq!(run(&check_failed, false), None, "no Others, nothing asked");
+        let none = tools(Says::new("hello", true), OpenEngineFake::failing());
+        assert_eq!(run(&none, true), None, "no separator installed");
+    }
+
+    #[test]
+    fn a_fast_session_separator_is_streamed_in_a_live_meeting() {
+        use crate::separation_fake::FakeSeparator;
+        let fake = FakeSeparator::new(|fed_ms, _| macalla_core::speakers::Separation {
+            turns: vec![turn_of(0, 0, 60_000)],
+            processed_ms: fed_ms,
+        });
+        let streams = Arc::clone(&fake.streams);
+        let (tools, _) = with_session_separator(
+            "live-fast",
+            tools(Says::new("hello", true), OpenEngineFake::failing()),
+            fake,
+            false,
+        );
+        let model = crate::separation::Separators::test_model("live-fast");
+        let held_while_recording = Arc::new(AtomicUsize::new(usize::MAX));
+        let ending = Arc::new(Ending::new());
+        let drained = when_all_drained(&ending, 2, Ending::stop);
+        let you_drained = drained();
+        let (seen, held_model) = (Arc::clone(&held_while_recording), model.clone());
+        let you = Scripted::new(tones(2, &[0.5])).then(move || {
+            seen.store(
+                crate::separation::live_streams_open(&held_model),
+                Ordering::SeqCst,
+            );
+            you_drained();
+        });
+        let others = Scripted::new(tones(4, &[1.0])).then(drained());
+
+        let mut seen_dropped = Vec::new();
+        let meeting = record(
+            &tools,
+            Box::new(you),
+            Some(Box::new(others)),
+            &mut |p| seen_dropped.push(p.separation_dropped),
+            &ending,
+        )
+        .unwrap()
+        .meeting;
+
+        assert_eq!(
+            streams.load(Ordering::SeqCst),
+            2,
+            "the check's, then the call's"
+        );
+        assert!(meeting.voices.contains(&Some(1)), "{:?}", meeting.voices);
+        assert!(seen_dropped.iter().all(Option::is_none), "{seen_dropped:?}");
+        assert_eq!(
+            held_while_recording.load(Ordering::SeqCst),
+            1,
+            "the call's stream holds the model while it records"
+        );
+        assert_eq!(
+            crate::separation::live_streams_open(&model),
+            0,
+            "and lets it go"
+        );
+    }
+
+    #[test]
+    fn a_microphone_only_meeting_loads_no_session_separator() {
+        use crate::separation_fake::FakeSeparator;
+        let fake = FakeSeparator::new(|_, _| macalla_core::speakers::Separation::default());
+        let (tools, loads) = with_session_separator(
+            "live-microphone-only",
+            tools(Says::new("hello", true), OpenEngineFake::failing()),
+            fake,
+            false,
+        );
+        let ending = Arc::new(Ending::new());
+        let drained = when_all_drained(&ending, 1, Ending::stop);
+        let you = Scripted::new(tones(4, &[1.0])).then(drained());
+
+        record(&tools, Box::new(you), None, &mut |_| {}, &ending).unwrap();
+
+        assert_eq!(loads.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_tail_that_does_not_fit_keeps_the_voices_so_far() {
+        let tools = tools(Says::new("x", true), OpenEngineFake::failing());
+        let committed = Committed::new(Arc::clone(&tools.pipeline), true);
+        let (tx, _rx) = sync_channel(1);
+        let mut tap = SeparationTap::new(tx, committed.clone());
+        committed.note_separation(Separation {
+            turns: vec![turn_of(0, 0, 1_000)],
+            processed_ms: 1_000,
+        });
+
+        tap.send(&vec![0.0; SEPARATION_BATCH]); // fills the one place
+        tap.send(&vec![0.0; 100]);
+        tap.flush(); // the tail finds it full
+
+        assert!(committed.separating(), "only the tail was lost");
+        assert!(committed.inner.lock().unwrap().separation.is_some());
+    }
+
+    #[test]
+    fn committed_generation_changes_with_the_turns_and_voices_and_not_the_audio_alone() {
+        let tools = tools(Says::new("x", true), OpenEngineFake::failing());
+        let committed = Committed::new(Arc::clone(&tools.pipeline), true);
+        let said = |start_ms: u64| Transcript {
+            text: "we ship on friday".into(),
+            is_final: true,
+            start_ms,
+            end_ms: start_ms + 1_000,
+        };
+        let start = committed.generation();
+
+        committed.note(Side::Others, &[said(1_000)], 2_000);
+        let one = committed.generation();
+        assert_ne!(one, start, "a commit");
+        committed.note(Side::Others, &[said(1_000)], 3_000);
+        assert_eq!(committed.generation(), one, "more audio, nothing new");
+        committed.note(Side::You, &[said(2_000)], 3_000);
+        let two = committed.generation();
+        assert_ne!(two, one, "a commit on the other side");
+
+        committed.note_separation(macalla_core::speakers::Separation {
+            turns: vec![turn_of(3, 900, 2_000)],
+            processed_ms: 2_000,
+        });
+        let three = committed.generation();
+        assert_ne!(three, two, "a snapshot");
+        committed.stop_separating();
+        let four = committed.generation();
+        assert_ne!(four, three, "separation given up");
+        committed.note_separation(macalla_core::speakers::Separation {
+            turns: Vec::new(),
+            processed_ms: 3_000,
+        });
+        assert_eq!(committed.generation(), four, "a snapshot ignored");
+    }
+
+    #[test]
+    fn committed_places_earlier_turns_when_a_later_snapshot_covers_them() {
+        let tools = tools(Says::new("x", true), OpenEngineFake::failing());
+        let committed = Committed::new(Arc::clone(&tools.pipeline), true);
+        let heard = Transcript {
+            text: "we ship on friday".into(),
+            is_final: true,
+            start_ms: 1_000,
+            end_ms: 2_000,
+        };
+        committed.note(Side::Others, &[heard], 2_000);
+
+        committed.note_separation(macalla_core::speakers::Separation {
+            turns: Vec::new(),
+            processed_ms: 1_000,
+        });
+        assert_eq!(committed.meeting().unwrap().voices, [None]);
+
+        committed.note_separation(macalla_core::speakers::Separation {
+            turns: vec![turn_of(3, 900, 2_000)],
+            processed_ms: 2_000,
+        });
+        assert_eq!(committed.meeting().unwrap().voices, [Some(1)]);
+
+        committed.stop_separating();
+        assert!(committed.meeting().unwrap().voices.is_empty());
+        committed.note_separation(macalla_core::speakers::Separation {
+            turns: vec![turn_of(3, 900, 2_000)],
+            processed_ms: 2_000,
+        });
+        assert!(committed.meeting().unwrap().voices.is_empty(), "stays off");
     }
 
     #[test]
@@ -1851,6 +3278,7 @@ mod tests {
             Ok(LiveMeeting {
                 ended_early: Some(Error::Platform(macalla_platform::Error::DeviceLost(device))),
                 meeting,
+                ..
             }) => {
                 assert_eq!(device, "call audio", "the first failure, not You's");
                 assert_eq!(speakers(meeting), [Some(YOU)]);
@@ -1915,9 +3343,161 @@ mod tests {
             Ok(LiveMeeting {
                 ended_early: Some(Error::CallAudioFormatChanged),
                 meeting,
+                ..
             }) => assert_eq!(speakers(meeting), [Some(OTHERS), Some(YOU)]),
             other => panic!("expected the meeting kept with the format change, got {other:?}"),
         }
+    }
+
+    /// Serves `first` on its first poll, then nothing until `go` is set (or
+    /// five seconds pass), then fails as system audio does when the output
+    /// it hears changes.
+    struct DeviceChangesWhen {
+        first: Vec<f32>,
+        go: Arc<AtomicBool>,
+        made: Instant,
+    }
+
+    impl Source for DeviceChangesWhen {
+        fn start(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn poll_into(&mut self, out: &mut Vec<f32>) -> Result<usize> {
+            if !self.first.is_empty() {
+                let n = self.first.len();
+                out.append(&mut self.first);
+                return Ok(n);
+            }
+            if !self.go.load(Ordering::SeqCst) && self.made.elapsed() < Duration::from_secs(5) {
+                return Ok(0);
+            }
+            Err(CaptureError::DeviceChanged.into())
+        }
+        fn finish_into(self: Box<Self>, _out: &mut Vec<f32>) -> Result<usize> {
+            Ok(0)
+        }
+    }
+
+    #[test]
+    fn a_device_change_in_the_call_audio_ends_the_meeting_and_keeps_both_voices() {
+        // Others speaks at 0.5 s, then its output changes once You's tone
+        // at 1 s has been served.
+        let tools = tools(Says::new("heard", true), OpenEngineFake::failing());
+        let go = Arc::new(AtomicBool::new(false));
+        let mut you = Scripted::new(tones(60, &[1.0]));
+        let go_now = Arc::clone(&go);
+        you.at_poll = Some((30, Box::new(move || go_now.store(true, Ordering::SeqCst))));
+        let others = DeviceChangesWhen {
+            first: tones(2, &[0.5]),
+            go,
+            made: Instant::now(),
+        };
+
+        let result = record(
+            &tools,
+            Box::new(you),
+            Some(Box::new(others)),
+            &mut |_| {},
+            &Ending::new(),
+        );
+
+        match &result {
+            Ok(LiveMeeting {
+                ended_early: Some(Error::CallAudioDeviceChanged),
+                meeting,
+                ..
+            }) => assert_eq!(speakers(meeting), [Some(OTHERS), Some(YOU)]),
+            other => panic!("expected the meeting kept with the device change, got {other:?}"),
+        }
+    }
+
+    /// Serves what `inner` does, and reports one rebuild once it has been
+    /// polled `after` times.
+    struct RebuildsWhen {
+        inner: Scripted,
+        after: usize,
+        polls: usize,
+    }
+
+    impl Source for RebuildsWhen {
+        fn start(&mut self) -> Result<()> {
+            self.inner.start()
+        }
+        fn poll_into(&mut self, out: &mut Vec<f32>) -> Result<usize> {
+            self.polls += 1;
+            self.inner.poll_into(out)
+        }
+        fn finish_into(self: Box<Self>, out: &mut Vec<f32>) -> Result<usize> {
+            Box::new(self.inner).finish_into(out)
+        }
+        fn rebuilds(&self) -> u64 {
+            u64::from(self.polls >= self.after)
+        }
+    }
+
+    #[test]
+    fn a_source_that_never_rebuilds_says_zero() {
+        assert_eq!(Scripted::new(Vec::new()).rebuilds(), 0);
+    }
+
+    #[test]
+    fn a_rebuild_is_seen_once_it_has_happened_and_stays_seen() {
+        let heard = Heard::default();
+        assert!(!heard.rebuilt());
+        heard.note_rebuilds(0);
+        assert!(!heard.rebuilt());
+        heard.note_rebuilds(1);
+        assert!(heard.rebuilt());
+        heard.note_rebuilds(0);
+        assert!(heard.rebuilt(), "a count that reads lower does not undo it");
+        heard.note_rebuilds(3);
+        assert!(heard.rebuilt());
+    }
+
+    #[test]
+    fn progress_says_the_call_audio_moved_once_its_source_rebuilt_and_keeps_saying_so() {
+        let tools = tools(Says::new("heard", true), OpenEngineFake::failing());
+        let ending = Arc::new(Ending::new());
+        let drained = when_all_drained(&ending, 2, Ending::stop);
+        let you = Scripted::new(tones(6, &[1.0])).then(drained());
+        let others = RebuildsWhen {
+            inner: Scripted::new(tones(6, &[2.0])).then(drained()),
+            after: 3,
+            polls: 0,
+        };
+        let mut seen = Vec::new();
+        record(
+            &tools,
+            Box::new(you),
+            Some(Box::new(others)),
+            &mut |p| seen.push(p.call_audio_moved),
+            &ending,
+        )
+        .unwrap();
+
+        assert_eq!(seen.last(), Some(&true), "{seen:?}");
+        let first = seen.iter().position(|&moved| moved).unwrap();
+        assert!(seen[first..].iter().all(|&moved| moved), "{seen:?}");
+    }
+
+    #[test]
+    fn progress_never_says_the_call_audio_moved_when_nothing_rebuilt() {
+        let tools = tools(Says::new("heard", true), OpenEngineFake::failing());
+        let (result, seen) = two_voices(&tools);
+        result.unwrap();
+        assert!(!seen.is_empty());
+        assert!(seen.iter().all(|p| !p.call_audio_moved), "{seen:?}");
+    }
+
+    #[test]
+    fn a_microphone_only_meeting_never_says_the_call_audio_moved() {
+        let tools = tools(Says::new("hello", true), OpenEngineFake::failing());
+        let ending = Arc::new(Ending::new());
+        let drained = when_all_drained(&ending, 1, Ending::stop);
+        let you = Scripted::new(tones(4, &[1.0])).then(drained());
+        let mut seen = Vec::new();
+        record(&tools, Box::new(you), None, &mut |p| seen.push(p), &ending).unwrap();
+        assert!(seen.iter().all(|p| !p.call_audio_moved), "{seen:?}");
     }
 
     #[test]
@@ -1925,6 +3505,10 @@ mod tests {
         assert!(matches!(
             Error::from(CaptureError::FormatChanged),
             Error::CallAudioFormatChanged
+        ));
+        assert!(matches!(
+            Error::from(CaptureError::DeviceChanged),
+            Error::CallAudioDeviceChanged
         ));
         let resampler = macalla_core::Error::Audio("resampler".into());
         assert!(matches!(
@@ -1990,7 +3574,24 @@ mod tests {
         assert!(!meeting.meeting.named_speakers);
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_build_hears_the_calls_side_on_macos_and_on_windows_only_with_the_feature() {
+        #[cfg(target_os = "macos")]
+        const _: () = assert!(HEARS_CALL_AUDIO);
+        #[cfg(target_os = "linux")]
+        const _: () = assert!(!HEARS_CALL_AUDIO);
+        #[cfg(all(windows, not(feature = "windows-call-audio")))]
+        const _: () = assert!(!HEARS_CALL_AUDIO);
+        #[cfg(all(windows, feature = "windows-call-audio"))]
+        const _: () = assert!(HEARS_CALL_AUDIO);
+    }
+
+    /// On Windows this is the gate that keeps the meetings interface
+    /// Mac-first: the capture exists, and is not opened.
+    #[cfg(all(
+        not(target_os = "macos"),
+        not(all(windows, feature = "windows-call-audio"))
+    ))]
     #[test]
     fn elsewhere_the_call_audio_is_unavailable_as_unsupported() {
         let call = open_call_audio();
@@ -2728,6 +4329,534 @@ mod tests {
             committed.meeting().unwrap().turns,
             whole.turns,
             "all of it by the end"
+        );
+    }
+
+    /// `tones` made exact for a 16-bit piece, so what is read back can be
+    /// compared sample for sample.
+    fn exact_tones(seconds: usize, at_s: &[f32]) -> Vec<f32> {
+        tones(seconds, at_s)
+            .into_iter()
+            .map(|s| (s * 32_768.0).round() / 32_768.0)
+            .collect()
+    }
+
+    fn pieces_root(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "macalla-session-live-pieces-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Delivers `pre_roll` on the poll the meeting lets go of as it starts,
+    /// then `inner`'s audio: a device that filled its ring while it started.
+    struct WithPreRoll {
+        pre_roll: Option<Vec<f32>>,
+        inner: Scripted,
+    }
+
+    impl Source for WithPreRoll {
+        fn start(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn poll_into(&mut self, out: &mut Vec<f32>) -> Result<usize> {
+            if let Some(pre_roll) = self.pre_roll.take() {
+                out.extend_from_slice(&pre_roll);
+                return Ok(pre_roll.len());
+            }
+            self.inner.poll_into(out)
+        }
+        fn finish_into(self: Box<Self>, out: &mut Vec<f32>) -> Result<usize> {
+            Box::new(self.inner).finish_into(out)
+        }
+    }
+
+    #[test]
+    fn pieces_start_at_the_meetings_sample_0_not_the_preroll() {
+        let root = pieces_root("pre-roll");
+        let tools = tools(Says::new("hello", true), OpenEngineFake::failing());
+        let ending = Arc::new(Ending::new());
+        let drained = when_all_drained(&ending, 2, Ending::stop);
+        let you = exact_tones(3, &[1.0]);
+        let others = exact_tones(2, &[0.5]);
+        let recording = Recording::start(
+            &root,
+            1_000,
+            &[recording::Stream::You, recording::Stream::Others],
+        );
+        let source = |samples: &Vec<f32>, drained| -> Box<dyn Source> {
+            Box::new(WithPreRoll {
+                pre_roll: Some(vec![0.25; 4_000]),
+                inner: Scripted::new(samples.clone()).then(drained),
+            })
+        };
+
+        prepare(
+            &tools,
+            source(&you, drained()),
+            Some(source(&others, drained())),
+        )
+        .unwrap()
+        .keeping_pieces(recording.clone())
+        .record(&mut |_| {}, &ending)
+        .unwrap();
+
+        let found = recording::unfinished(&root);
+        assert_eq!(found.len(), 1);
+        let read: Vec<f32> = found[0].read(recording::Stream::You).flatten().collect();
+        assert!(
+            read == you,
+            "You: {} samples, not {}",
+            read.len(),
+            you.len()
+        );
+        let read: Vec<f32> = found[0].read(recording::Stream::Others).flatten().collect();
+        assert!(read == others, "Others: {} samples", read.len());
+    }
+
+    #[test]
+    fn every_sample_fed_is_kept_including_a_sources_zeros_and_its_tail() {
+        /// Serves its audio, then a tail at finish, as a resampler holds one.
+        struct Tailed {
+            inner: Scripted,
+            tail: Vec<f32>,
+        }
+        impl Source for Tailed {
+            fn start(&mut self) -> Result<()> {
+                Ok(())
+            }
+            fn poll_into(&mut self, out: &mut Vec<f32>) -> Result<usize> {
+                self.inner.poll_into(out)
+            }
+            fn finish_into(self: Box<Self>, out: &mut Vec<f32>) -> Result<usize> {
+                out.extend_from_slice(&self.tail);
+                Ok(self.tail.len())
+            }
+        }
+        let root = pieces_root("tail");
+        let tools = tools(Says::new("hello", true), OpenEngineFake::failing());
+        let ending = Arc::new(Ending::new());
+        let drained = when_all_drained(&ending, 1, Ending::stop);
+        // Zeros where a source lost audio count on the clock like any other.
+        let mut heard = exact_tones(2, &[0.5]);
+        heard.extend(std::iter::repeat_n(0.0, 8_000));
+        let tail = vec![0.5; 321];
+        let recording = Recording::start(&root, 2_000, &[recording::Stream::You]);
+
+        prepare(
+            &tools,
+            fresh(Box::new(Tailed {
+                inner: Scripted::new(heard.clone()).then(drained()),
+                tail: tail.clone(),
+            })),
+            None,
+        )
+        .unwrap()
+        .keeping_pieces(recording)
+        .record(&mut |_| {}, &ending)
+        .unwrap();
+
+        let read: Vec<f32> = recording::unfinished(&root)[0]
+            .read(recording::Stream::You)
+            .flatten()
+            .collect();
+        heard.extend_from_slice(&tail);
+        assert!(read == heard, "{} samples, not {}", read.len(), heard.len());
+    }
+
+    #[test]
+    fn a_recording_that_cannot_write_does_not_end_the_meeting() {
+        let root = pieces_root("cannot-write");
+        let blocked = root.join("a-file");
+        std::fs::write(&blocked, b"where the folder would go").unwrap();
+        let tools = tools(
+            Says::new("we ship on friday", true),
+            OpenEngineFake::failing(),
+        );
+        let ending = Arc::new(Ending::new());
+        let drained = when_all_drained(&ending, 2, Ending::stop);
+        let you = Scripted::new(tones(10, &[1.0, 6.0])).then(drained());
+        let others = Scripted::new(tones(8, &[3.5])).then(drained());
+        let recording = Recording::start(
+            &blocked,
+            3_000,
+            &[recording::Stream::You, recording::Stream::Others],
+        );
+        let mut seen = Vec::new();
+
+        let meeting = prepare(&tools, fresh(Box::new(you)), Some(fresh(Box::new(others))))
+            .unwrap()
+            .keeping_pieces(recording)
+            .record(&mut |p| seen.push(p), &ending)
+            .unwrap();
+
+        assert_eq!(meeting.ended_early.map(|e| e.to_string()), None);
+        assert_eq!(
+            speakers(&meeting.meeting),
+            [Some(YOU), Some(OTHERS), Some(YOU)]
+        );
+        assert!(seen.last().unwrap().recording_stopped.is_some(), "{seen:?}");
+    }
+
+    #[test]
+    fn a_meeting_keeping_no_pieces_says_nothing_stopped() {
+        let tools = tools(
+            Says::new("we ship on friday", true),
+            OpenEngineFake::failing(),
+        );
+        let (result, seen) = two_voices(&tools);
+        result.unwrap();
+        assert!(seen.iter().all(|p| p.recording_stopped.is_none()));
+    }
+
+    #[test]
+    fn an_unfinished_recording_is_heard_back_as_the_meeting_it_was() {
+        let root = pieces_root("heard-back");
+        let tools = tools(
+            Says::new("we ship on friday", true),
+            OpenEngineFake::failing(),
+        );
+        let ending = Arc::new(Ending::new());
+        let drained = when_all_drained(&ending, 2, Ending::stop);
+        let you = Scripted::new(tones(10, &[1.0, 6.0])).then(drained());
+        let others = Scripted::new(tones(8, &[3.5])).then(drained());
+        let recording = Recording::start(
+            &root,
+            4_000,
+            &[recording::Stream::You, recording::Stream::Others],
+        );
+        let live = prepare(&tools, fresh(Box::new(you)), Some(fresh(Box::new(others))))
+            .unwrap()
+            .keeping_pieces(recording)
+            .record(&mut |_| {}, &ending)
+            .unwrap()
+            .meeting;
+
+        let found = recording::unfinished(&root);
+        let heard =
+            meeting::transcribe_streams(&tools, &found[0], &mut |_| {}, &AtomicBool::new(false))
+                .unwrap()
+                .meeting;
+
+        assert_eq!(speakers(&heard), [Some(YOU), Some(OTHERS), Some(YOU)]);
+        assert!(heard.named_speakers);
+        assert_eq!(heard.audio_ms, Some(10_000));
+        let times = |m: &MeetingTranscript| -> Vec<(u64, u64)> {
+            m.turns.iter().map(|t| (t.start_ms, t.end_ms)).collect()
+        };
+        assert_eq!(
+            times(&heard),
+            times(&live),
+            "the same clock as the live meeting"
+        );
+    }
+
+    #[test]
+    fn an_unfinished_microphone_only_recording_names_no_speaker_and_a_stop_keeps_nothing() {
+        let root = pieces_root("heard-back-mic");
+        let tools = tools(Says::new("hello", true), OpenEngineFake::failing());
+        let recording = Recording::start(&root, 5_000, &[recording::Stream::You]);
+        recording
+            .tap(recording::Stream::You)
+            .write(&exact_tones(4, &[1.0]));
+        recording.close();
+        let found = recording::unfinished(&root);
+
+        let heard =
+            meeting::transcribe_streams(&tools, &found[0], &mut |_| {}, &AtomicBool::new(false))
+                .unwrap()
+                .meeting;
+        assert_eq!(speakers(&heard), [None]);
+        assert!(!heard.named_speakers);
+
+        let stopped =
+            meeting::transcribe_streams(&tools, &found[0], &mut |_| {}, &AtomicBool::new(true));
+        assert!(matches!(stopped, Err(Error::Stopped)), "{stopped:?}");
+    }
+
+    #[test]
+    fn hearing_an_unfinished_recording_reports_progress_over_both_streams() {
+        let root = pieces_root("heard-back-progress");
+        let tools = tools(Says::new("hello", true), OpenEngineFake::failing());
+        let recording = Recording::start(
+            &root,
+            6_000,
+            &[recording::Stream::You, recording::Stream::Others],
+        );
+        recording
+            .tap(recording::Stream::You)
+            .write(&exact_tones(40, &[1.0]));
+        recording
+            .tap(recording::Stream::Others)
+            .write(&exact_tones(20, &[2.0]));
+        recording.close();
+        let found = recording::unfinished(&root);
+        let mut seen = Vec::new();
+
+        meeting::transcribe_streams(
+            &tools,
+            &found[0],
+            &mut |p| seen.push(p),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+
+        assert!(seen.len() >= 3, "a report a piece: {seen:?}");
+        assert!(seen.windows(2).all(|w| w[0].done_ms <= w[1].done_ms));
+        let last = seen.last().unwrap();
+        assert_eq!((last.done_ms, last.of_ms), (60_000, 60_000));
+    }
+
+    #[test]
+    fn hearing_an_unfinished_recording_stops_within_a_second_of_audio() {
+        /// Streams that ask the stop at their first push, and count what
+        /// they were given.
+        struct StopsAtOnce {
+            stop: Arc<AtomicBool>,
+            pushed: Arc<AtomicUsize>,
+        }
+        struct StopsStream {
+            stop: Arc<AtomicBool>,
+            pushed: Arc<AtomicUsize>,
+        }
+        impl SttStream for StopsStream {
+            fn push(&mut self, samples: &[f32]) -> macalla_core::Result<()> {
+                self.stop.store(true, Ordering::SeqCst);
+                self.pushed.fetch_add(samples.len(), Ordering::SeqCst);
+                Ok(())
+            }
+            fn poll(&mut self) -> macalla_core::Result<Vec<Transcript>> {
+                Ok(Vec::new())
+            }
+            fn finish(self: Box<Self>) -> macalla_core::Result<Vec<Transcript>> {
+                Ok(Vec::new())
+            }
+        }
+        impl SttEngine for StopsAtOnce {
+            fn id(&self) -> &'static str {
+                "stops"
+            }
+            fn caps(&self) -> EngineCaps {
+                EngineCaps {
+                    streaming: true,
+                    owns_segmentation: true,
+                    concurrent_streams: true,
+                    ..EngineCaps::batch()
+                }
+            }
+            fn stream(&self, _ctx: &SttContext) -> macalla_core::Result<Box<dyn SttStream>> {
+                Ok(Box::new(StopsStream {
+                    stop: Arc::clone(&self.stop),
+                    pushed: Arc::clone(&self.pushed),
+                }))
+            }
+            fn transcribe(
+                &self,
+                _audio: &AudioSegment,
+                _ctx: &SttContext,
+            ) -> macalla_core::Result<Transcript> {
+                unreachable!()
+            }
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let pushed = Arc::new(AtomicUsize::new(0));
+        let mut session = Session::with_engine(
+            Box::new(StopsAtOnce {
+                stop: Arc::clone(&stop),
+                pushed: Arc::clone(&pushed),
+            }),
+            Dictionary::from_json("{}").unwrap(),
+            "none",
+            Config::default(),
+        );
+        session.detector = energy;
+        let tools = session.meeting_tools().unwrap();
+        let root = pieces_root("stops-soon");
+        let recording = Recording::start(&root, 7_000, &[recording::Stream::You]);
+        recording
+            .tap(recording::Stream::You)
+            .write(&exact_tones(30, &[1.0]));
+        recording.close();
+        let found = recording::unfinished(&root);
+
+        let heard = meeting::transcribe_streams(&tools, &found[0], &mut |_| {}, &stop);
+
+        assert!(matches!(heard, Err(Error::Stopped)), "{heard:?}");
+        assert!(
+            pushed.load(Ordering::SeqCst) <= SAMPLE_RATE as usize,
+            "{} samples given after the stop was asked",
+            pushed.load(Ordering::SeqCst)
+        );
+    }
+
+    /// A meeting of both streams kept in pieces under `root`, closed, and
+    /// read back: You speaks at 1 s and 6 s, Others at 3.5 s.
+    fn two_streams_kept(root: &std::path::Path, started_ms: u64) -> recording::Unfinished {
+        let recording = Recording::start(
+            root,
+            started_ms,
+            &[recording::Stream::You, recording::Stream::Others],
+        );
+        recording
+            .tap(recording::Stream::You)
+            .write(&exact_tones(10, &[1.0, 6.0]));
+        recording
+            .tap(recording::Stream::Others)
+            .write(&exact_tones(8, &[3.5]));
+        recording.close();
+        recording::unfinished(root).remove(0)
+    }
+
+    #[test]
+    fn the_pass_never_hands_a_cloud_engine_the_meetings_sound() {
+        let local = Says::new("heard on this mac", true);
+        let cloud = Says::new("heard in the cloud", true);
+        let (local_pieces, cloud_pieces) = (Arc::clone(&local.pieces), Arc::clone(&cloud.pieces));
+        let mut session = Session::with_engines(
+            Box::new(local),
+            Some(("fakecloud".into(), Box::new(cloud))),
+            Dictionary::from_json("{}").unwrap(),
+            "none",
+            Config::default(),
+        );
+        session.detector = energy;
+        let tools = session.meeting_tools().unwrap();
+        let root = pieces_root("pass-cloud");
+        let kept = two_streams_kept(&root, 8_000);
+
+        let heard =
+            meeting::transcribe_streams(&tools, &kept, &mut |_| {}, &AtomicBool::new(false))
+                .unwrap()
+                .meeting;
+
+        assert_eq!(
+            cloud_pieces.load(Ordering::SeqCst),
+            0,
+            "no piece went to the cloud"
+        );
+        assert_eq!(local_pieces.load(Ordering::SeqCst), 3);
+        assert!(
+            heard
+                .turns
+                .iter()
+                .all(|t| t.text.to_lowercase().contains("on this mac")),
+            "{:?}",
+            heard.turns
+        );
+    }
+
+    #[test]
+    fn the_pass_tells_the_voices_in_others_apart_a_piece_at_a_time() {
+        use crate::separation_fake::FakeSeparator;
+        let fake = FakeSeparator::new(|fed_ms, _| macalla_core::speakers::Separation {
+            turns: vec![turn_of(4, 3_000, 5_000)],
+            processed_ms: fed_ms,
+        });
+        let (streams, separates) = (Arc::clone(&fake.streams), Arc::clone(&fake.separates));
+        let tools = tools(Says::new("hello", true), OpenEngineFake::failing())
+            .with_separator(Arc::new(fake));
+        let root = pieces_root("pass-voices");
+        let kept = two_streams_kept(&root, 9_000);
+
+        let passed =
+            meeting::transcribe_streams(&tools, &kept, &mut |_| {}, &AtomicBool::new(false))
+                .unwrap();
+        assert_eq!(passed.separation_dropped, None, "it told them apart");
+        let heard = passed.meeting;
+
+        assert_eq!(speakers(&heard), [Some(YOU), Some(OTHERS), Some(YOU)]);
+        assert_eq!(heard.voices, [None, Some(1), None], "only Others is placed");
+        assert_eq!(streams.load(Ordering::SeqCst), 1, "streamed");
+        assert_eq!(
+            separates.load(Ordering::SeqCst),
+            0,
+            "never handed the whole call at once"
+        );
+    }
+
+    #[test]
+    fn a_pass_whose_separator_fails_says_so_and_keeps_the_words() {
+        use crate::separation_fake::FakeSeparator;
+        let fake = FakeSeparator::new(|fed_ms, _| macalla_core::speakers::Separation {
+            turns: vec![turn_of(4, 3_000, 5_000)],
+            processed_ms: fed_ms,
+        })
+        .failing();
+        let tools = tools(Says::new("hello", true), OpenEngineFake::failing())
+            .with_separator(Arc::new(fake));
+        let root = pieces_root("pass-separator-fails");
+        let kept = two_streams_kept(&root, 9_000);
+
+        let passed =
+            meeting::transcribe_streams(&tools, &kept, &mut |_| {}, &AtomicBool::new(false))
+                .unwrap();
+
+        assert_eq!(
+            speakers(&passed.meeting),
+            [Some(YOU), Some(OTHERS), Some(YOU)]
+        );
+        assert!(passed.meeting.voices.is_empty());
+        assert_eq!(passed.separation_dropped, Some(SeparationDropped::Failed));
+    }
+
+    #[test]
+    fn a_pass_whose_separator_cannot_open_says_it_failed_before_any_voice() {
+        struct WontOpen;
+        impl macalla_core::speakers::SpeakerSeparator for WontOpen {
+            fn id(&self) -> &'static str {
+                "wont-open"
+            }
+            fn max_speakers(&self) -> u8 {
+                2
+            }
+            fn stream(&self) -> macalla_core::Result<Box<dyn SeparatorStream>> {
+                Err(macalla_core::Error::Unsupported {
+                    engine: "wont-open",
+                    what: "a stream",
+                })
+            }
+        }
+        let tools = tools(Says::new("hello", true), OpenEngineFake::failing())
+            .with_separator(Arc::new(WontOpen));
+        let root = pieces_root("pass-separator-wont-open");
+        let kept = two_streams_kept(&root, 9_000);
+
+        let passed =
+            meeting::transcribe_streams(&tools, &kept, &mut |_| {}, &AtomicBool::new(false))
+                .unwrap();
+
+        assert_eq!(passed.meeting.turns.len(), 3);
+        assert!(passed.meeting.voices.is_empty());
+        assert_eq!(
+            passed.separation_dropped,
+            Some(SeparationDropped::FailedBeforeAnyVoice)
+        );
+    }
+
+    #[test]
+    fn a_microphone_only_pass_names_no_separation_failure() {
+        use crate::separation_fake::FakeSeparator;
+        let fake = FakeSeparator::new(|_, _| Separation::default()).failing();
+        let tools = tools(Says::new("hello", true), OpenEngineFake::failing())
+            .with_separator(Arc::new(fake));
+        let root = pieces_root("pass-mic-only-separator");
+        let recording = Recording::start(&root, 5_000, &[recording::Stream::You]);
+        recording
+            .tap(recording::Stream::You)
+            .write(&exact_tones(4, &[1.0]));
+        recording.close();
+        let found = recording::unfinished(&root);
+
+        let passed =
+            meeting::transcribe_streams(&tools, &found[0], &mut |_| {}, &AtomicBool::new(false))
+                .unwrap();
+
+        assert_eq!(
+            passed.separation_dropped, None,
+            "nothing was to be told apart"
         );
     }
 }

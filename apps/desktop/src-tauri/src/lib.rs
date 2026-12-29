@@ -19,23 +19,40 @@ mod dictionary_words;
 mod engine_words;
 mod enhancement_words;
 mod files;
+mod gpu;
 mod history;
+mod library;
 mod links;
 mod logging;
 mod login;
 mod login_words;
+mod meeting_copy;
+mod meeting_copy_words;
 mod meeting_words;
+mod meetings_words;
 mod microphone_words;
 mod models;
+#[cfg(target_os = "macos")]
+mod native_panel;
+mod notes_words;
+mod onboarding;
+mod onboarding_words;
 #[cfg(target_os = "macos")]
 mod overlay_panel;
 #[cfg(target_os = "windows")]
 mod overlay_windows;
 mod paste_words;
+mod pill;
+mod pill_focus;
+mod pill_place;
+mod quit;
 mod say;
 mod shortcut;
 mod shortcut_words;
+mod sidebar;
+mod sidebar_words;
 mod single;
+mod startup;
 mod translate_words;
 mod tray;
 mod tray_words;
@@ -70,6 +87,8 @@ pub fn run() {
             commands::unload_choose,
             commands::clean_transcript,
             commands::clean_transcript_set,
+            gpu::gpu_allowed,
+            gpu::gpu_allowed_set,
             commands::about,
             commands::licenses,
             commands::dictionary_info,
@@ -96,6 +115,8 @@ pub fn run() {
             commands::models_overview,
             commands::cleanup_choose,
             commands::server_models,
+            commands::notes_model_choose,
+            commands::notes_model_copy,
             commands::openrouter_models,
             commands::pool_models,
             models::models_list,
@@ -103,6 +124,11 @@ pub fn run() {
             models::model_cancel,
             models::model_remove,
             models::models_dir,
+            models::engine_choose_when_ready,
+            models::separation_verdict,
+            onboarding::onboarding_models,
+            onboarding::separation_skip,
+            onboarding::separation_offer,
             files::meeting_choose_file,
             files::meeting_open_file,
             files::meeting_summarise,
@@ -117,7 +143,15 @@ pub fn run() {
             files::meeting_correction_offer,
             files::meeting_live_start,
             files::meeting_live_stop,
+            files::meeting_live_set_notes,
             files::meeting_running_live,
+            files::meeting_running_recovery,
+            files::meeting_unrecovered,
+            files::meeting_unrecovered_delete,
+            files::meeting_pass_failed,
+            files::meeting_pass_delete,
+            files::meeting_keep_audio,
+            files::meeting_keep_audio_set,
             files::meeting_live_words,
             files::meeting_batch_start,
             files::meeting_batch,
@@ -133,99 +167,46 @@ pub fn run() {
             commands::dictation_finish,
             login::launch_at_login,
             login::launch_at_login_set,
-            links::open_link
+            meeting_copy::markdown_copy,
+            meeting_copy::markdown_copy_set,
+            meeting_copy::markdown_copy_choose,
+            meeting_copy::markdown_copy_use_suggested,
+            meeting_copy::markdown_copy_transcript_set,
+            meeting_copy::markdown_copy_zone,
+            sidebar::sidebar,
+            library::library_list,
+            library::library_search,
+            library::library_folders,
+            library::library_set_folder,
+            library::library_meeting,
+            library::library_rename,
+            library::library_set_notes,
+            library::library_separation_offer,
+            library::library_name_speaker,
+            library::library_set_line_speaker,
+            library::library_set_line_new_speaker,
+            library::library_delete,
+            library::library_trash,
+            library::library_restore,
+            library::library_delete_forever,
+            library::library_empty_trash,
+            library::library_words,
+            library::library_copy,
+            library::library_import_transcript,
+            library::library_follow_up,
+            library::library_copy_follow_up,
+            library::library_set_action_owner,
+            files::library_summarise,
+            files::library_summary_error,
+            files::ask::library_ask,
+            files::ask_across::library_ask_across,
+            links::open_link,
+            pill::pill_words,
+            pill::pill_open,
+            pill::pill_collapse,
+            pill::pill_drag
         ])
-        .setup(|app| {
-            // History first, because the dictation thread records into it;
-            // then the session and the shortcut, on their own threads. The
-            // tray and the commands reach both through managed state.
-            let history = history::HistoryHandle::open(app.handle());
-            app.manage(history.clone());
-            app.manage(models::Downloads::default());
-            let meetings = files::Meetings::default();
-            // A live meeting the last quit held is offered back on the
-            // Files page, until the person copies, saves or clears it.
-            if let Ok(dir) = app.path().app_data_dir() {
-                meetings.offer_held(&dir);
-            }
-            app.manage(meetings);
-            app.manage(files::ChosenFiles::default());
-            // The translator for the Files page. Apple's is on-device: Apple
-            // documents that every TranslationSession translation runs on
-            // the device, and a whole meeting translated the same with the
-            // network unplugged, so it needs no "leaves this Mac" label
-            // (nothing leaves the machine unless turned on). A backend that sends text anywhere would.
-            // Without the `translate-apple` feature, off macOS, or on an
-            // older SDK, it reports itself unavailable and the page says so
-            // (rule 4: the app is complete without it).
-            app.manage(files::translation::Translation(std::sync::Arc::new(
-                macalla_translators::apple::AppleTranslation::new(),
-            )));
-            // The overlay's web view moves into a non-activating panel on
-            // macOS before the dictation thread exists, so no dictation can
-            // show Tauri's window first (`overlay_panel`).
-            #[cfg(target_os = "macos")]
-            if let Some(overlay) = app.get_webview_window("overlay") {
-                overlay_panel::install(&overlay);
-            }
-            // Read before the history moves into the dictation thread: the
-            // checklist below asks about the engine dictation will open.
-            let chosen_engine = history.engine_choice();
-            app.manage(dictation::start(app.handle().clone(), history));
-            tray::build(app.handle())?;
-            // The menu bar while a window is in front: Tauri's default with
-            // About and Help changed (`app_menu`).
-            #[cfg(target_os = "macos")]
-            {
-                app.set_menu(app_menu::build(app.handle())?)?;
-                app.on_menu_event(app_menu::on_menu_event);
-            }
-
-            // First launch, or a rebuild that lost its grants: the checklist
-            // comes to the front until everything on it is done. A tray app
-            // with nothing to say stays hidden.
-            if commands::setup_is_complete(chosen_engine.as_deref()) {
-                tracing::info!("setup complete; staying in the tray");
-            } else if let Some(window) = app.get_webview_window("main") {
-                tracing::info!("setup incomplete; showing the checklist");
-                let _ = window.show();
-                let _ = window.set_focus();
-            }
-
-            // A tray app: the window starts hidden (tauri.conf.json) and
-            // closing it hides it rather than quitting, so "Open Macalla…"
-            // and the tray icon stay meaningful.
-            // Recorded here, from the window's own native drag-drop event,
-            // rather than trusted from the page: only the main window's own
-            // drops are recorded, never the overlay's, so `meeting_open_file`
-            // and `meeting_batch_start` can trust a path that came from a
-            // drop. The page then hears `files-dropped` with exactly the
-            // paths recorded, and opens those: never a folder, or a path
-            // that was not recorded, and only once they are recorded.
-            if let Some(window) = app.get_webview_window("main") {
-                let hide_on_close = window.clone();
-                let drops_to = app.handle().clone();
-                let chosen = app.state::<files::ChosenFiles>().inner().clone();
-                window.on_window_event(move |event| match event {
-                    tauri::WindowEvent::CloseRequested { api, .. } => {
-                        api.prevent_close();
-                        if let Err(e) = hide_on_close.hide() {
-                            tracing::info!("could not hide the main window: {e}");
-                        }
-                    }
-                    tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) => {
-                        let recorded = chosen.record_dropped(paths);
-                        if !recorded.is_empty() {
-                            use tauri::Emitter;
-                            let _ = drops_to.emit_to("main", "files-dropped", recorded);
-                        }
-                    }
-                    _ => {}
-                });
-            }
-
-            Ok(())
-        })
+        .setup(startup::setup)
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|app, event| {
@@ -255,12 +236,18 @@ pub fn run() {
                 let downloads = app.state::<models::Downloads>();
                 let dictator = app.state::<dictation::Dictator>();
                 files.stop_now();
+                // The Markdown copy starts stopping here, after the Files
+                // jobs have been told to stop, and is waited for at the end
+                // within the same deadline (at most two seconds): what it
+                // does not write stays queued for the next launch.
+                meeting_copy::begin_shutdown();
                 downloads.begin_quitting();
 
                 // One deadline shared by every wait below: a model still
                 // compiling its first Metal shaders (about ten seconds on a
-                // fresh install) can still outlast it -- known, not fixed
-                // here.
+                // fresh install, or in the speaker separator's warm-up after
+                // an update, which starts once dictation has opened) can
+                // still outlast it -- known, not fixed here.
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
                 let total_started = std::time::Instant::now();
 
@@ -279,6 +266,11 @@ pub fn run() {
                 if !dictation_finished {
                     tracing::warn!("the dictation thread did not end before the quit deadline");
                 }
+
+                // What endpoints refused during this run, for the next one.
+                // Skipped if History is busy: the dictation thread saves
+                // after its own row anyway, and quit is never held up.
+                app.state::<history::HistoryHandle>().save_learned_if_free();
 
                 let warm_up_started = std::time::Instant::now();
                 let warm_up_finished = downloads.wait_until(deadline);
@@ -304,6 +296,25 @@ pub fn run() {
                 // Espanso: its resume timer would die with the process.
                 macalla_platform::paste::resume_paused_now();
 
+                let meeting_copy_finished = meeting_copy::wait_for_shutdown(deadline);
+
+                // Last, once the meetings, Files jobs and warm-up that use
+                // it have ended: the speaker separator's process-wide cache
+                // holds ggml's Metal resources, and left to the C++ static
+                // destructors at exit they are freed after the Metal device
+                // and abort the process. A miss leaves the model in use
+                // loaded, and the process then ends at once below, without
+                // the static destructors.
+                // This wait can run past the deadline by the time a model
+                // takes to free, which happens after its last hold ends.
+                let separator_started = std::time::Instant::now();
+                let separator_finished =
+                    macalla_session::separation::release_all_for_quit(deadline);
+                let separator_ms = separator_started.elapsed().as_millis() as u64;
+                if !separator_finished {
+                    tracing::warn!("the speaker separator was still in use at the quit deadline");
+                }
+
                 // How long quit spent on each part,
                 // at `info` rather than only the `warn` lines above, which
                 // fire only on a miss. `dictation_ms` covers a local
@@ -317,9 +328,42 @@ pub fn run() {
                     warm_up_finished,
                     files_ms,
                     files_finished,
+                    meeting_copy_finished,
+                    separator_ms,
+                    separator_finished,
                     total_ms = total_started.elapsed().as_millis() as u64,
                     "quit: released the speech engine and stopped background work"
                 );
+
+                // A miss may leave a model alive, which the C++ static
+                // destructors would then free after ggml's Metal device and
+                // abort on. `quit::end_now` says what it skips, and why
+                // nothing is lost.
+                let exit = quit::QuitWaits {
+                    dictation: dictation_finished,
+                    warm_up: warm_up_finished,
+                    files: files_finished,
+                    meeting_copy: meeting_copy_finished,
+                    separator: separator_finished,
+                }
+                .exit();
+                // Every wait finished, so nothing is still running a model
+                // and the process did not crash: no graphics card fence it
+                // leaves open means a driver crash (`gpu.rs`). A missed
+                // wait may be a model hung on the card, so its fences stay.
+                if exit == quit::QuitExit::Normal {
+                    if let Some(fences) = app.state::<gpu::QuitFences>().0.as_ref() {
+                        gpu::close_at_quit(fences);
+                    }
+                }
+                #[cfg(unix)]
+                if exit == quit::QuitExit::Immediately {
+                    tracing::warn!("quit: a wait missed its deadline, so ending the process now");
+                    quit::end_now(app);
+                }
+                // Windows exits the usual way: see `quit::end_now`.
+                #[cfg(not(unix))]
+                let _ = exit;
             }
         });
 }
@@ -418,23 +462,38 @@ mod command_scopes {
     /// The app commands the overlay may call, and the only ones: its cancel
     /// and finish buttons'. No other window may call them.
     const OVERLAY_COMMANDS: &[&str] = &["dictation_cancel", "dictation_finish"];
-    /// Commands both windows may call: the two that pass the shortcut a
+    /// Commands every window may call: the two that pass the shortcut a
     /// window's own keys on Windows, where a focused Macalla window hides
-    /// them from the keyboard hook (`src/forwardKeys.ts`).
+    /// them from the keyboard hook (`src/forwardKeys.ts`). The meeting
+    /// pill's open panel takes focus for My notes, so a push-to-talk key
+    /// released there is heard only through these.
     const SHARED_COMMANDS: &[&str] = &["shortcut_key", "shortcut_focus_lost"];
 
+    /// The app commands only the meeting pill may call: its words, opening,
+    /// collapsing and dragging it, and keeping My notes during the call.
+    const PILL_COMMANDS: &[&str] = &[
+        "pill_words",
+        "pill_open",
+        "pill_collapse",
+        "pill_drag",
+        "meeting_live_set_notes",
+    ];
+    /// The Meetings page's own Finish, which the pill's Finish calls too,
+    /// and the live meeting running, which a pill opened mid-meeting reads.
+    const PILL_SHARED_COMMANDS: &[&str] = &["meeting_live_stop", "meeting_running_live"];
+
     #[test]
-    fn the_main_window_may_call_every_app_command_but_the_overlays() {
+    fn the_main_window_may_call_every_app_command_but_the_overlays_and_the_pills() {
         let granted: Vec<String> = capabilities()
             .into_iter()
             .filter(|(_, windows, _)| windows.iter().any(|w| names_window(w, "main")))
             .flat_map(|(_, _, permissions)| permissions)
             .collect();
         for command in APP_COMMANDS {
-            if OVERLAY_COMMANDS.contains(command) {
+            if OVERLAY_COMMANDS.contains(command) || PILL_COMMANDS.contains(command) {
                 assert!(
                     !granted.contains(&allow(command)),
-                    "the main window can call the overlay's {command}"
+                    "the main window can call another window's {command}"
                 );
             } else {
                 assert!(
@@ -511,6 +570,83 @@ mod command_scopes {
     }
 
     #[test]
+    fn the_pill_may_call_only_its_own_commands_the_meetings_finish_and_the_shortcuts_keys() {
+        let allowed: Vec<String> = PILL_COMMANDS
+            .iter()
+            .chain(PILL_SHARED_COMMANDS)
+            .chain(SHARED_COMMANDS)
+            .map(|c| allow(c))
+            .collect();
+        for command in PILL_COMMANDS
+            .iter()
+            .chain(PILL_SHARED_COMMANDS)
+            .chain(SHARED_COMMANDS)
+        {
+            assert!(
+                APP_COMMANDS.contains(command),
+                "{command} is not a registered app command"
+            );
+        }
+        let mut granted = Vec::new();
+        let mut named = false;
+        for (file, windows, permissions) in capabilities() {
+            if !windows.iter().any(|w| names_window(w, "pill")) {
+                continue;
+            }
+            named = true;
+            let app: Vec<&String> = permissions
+                .iter()
+                .filter(|p| !p.contains(':') && !allowed.contains(p))
+                .collect();
+            assert!(app.is_empty(), "{file} lets the pill call {app:?}");
+            granted.extend(permissions.iter().filter(|p| allowed.contains(p)).cloned());
+        }
+        assert!(named, "no capability names the pill window");
+        for permission in &allowed {
+            assert!(
+                granted.contains(permission),
+                "the pill cannot call {permission}"
+            );
+        }
+    }
+
+    /// The core permissions the pill's page needs, and the only ones: it
+    /// listens to events (`listen`, and `unlisten` as it unmounts) and calls
+    /// app commands, which need no core permission. No window, webview,
+    /// path, menu, tray or app API; Rust shows, moves and hides the window.
+    const PILL_CORE: &[&str] = &["core:event:default"];
+
+    #[test]
+    fn the_pill_has_only_the_core_permissions_its_page_uses() {
+        for (file, windows, permissions) in capabilities() {
+            if !windows.iter().any(|w| names_window(w, "pill")) {
+                continue;
+            }
+            let core: Vec<&str> = permissions
+                .iter()
+                .map(String::as_str)
+                .filter(|p| p.contains(':'))
+                .collect();
+            assert_eq!(core, PILL_CORE, "{file}");
+        }
+    }
+
+    #[test]
+    fn only_the_pill_may_call_the_pills_commands() {
+        for (file, windows, permissions) in capabilities() {
+            if windows.iter().any(|w| names_window(w, "pill")) {
+                continue;
+            }
+            for command in PILL_COMMANDS {
+                assert!(
+                    !permissions.contains(&allow(command)),
+                    "{file} lets another window call {command}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn only_the_overlay_may_call_the_overlays_commands() {
         for (file, windows, permissions) in capabilities() {
             if windows.iter().any(|w| names_window(w, "overlay")) {
@@ -554,6 +690,35 @@ mod overlay_window {
         assert_eq!(overlay["focus"], false);
         assert_eq!(overlay["focusable"], false);
         assert_eq!(overlay["acceptFirstMouse"], true);
+    }
+}
+
+/// Pins the meeting pill window's settings in `tauri.conf.json`. It starts
+/// hidden and is shown only while a live meeting runs (`pill`); it is not
+/// focused when made and takes the first click while another app is in
+/// front. Unlike the overlay it is `focusable`: the open panel's My notes
+/// takes typing, and on macOS, where its web view moves into a panel that
+/// may become key (`native_panel`), this matters only if that panel could
+/// not be set up.
+#[cfg(test)]
+mod pill_window {
+    #[test]
+    fn the_pill_starts_hidden_unfocused_and_takes_the_first_click() {
+        let config: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).expect("the Tauri config");
+        let pill = config["app"]["windows"]
+            .as_array()
+            .expect("the config's windows")
+            .iter()
+            .find(|window| window["label"] == "pill")
+            .expect("the pill window");
+        assert_eq!(pill["url"], "pill.html");
+        assert_eq!(pill["visible"], false);
+        assert_eq!(pill["focus"], false);
+        assert_eq!(pill["acceptFirstMouse"], true);
+        assert_eq!(pill["decorations"], false);
+        assert_eq!(pill["alwaysOnTop"], true);
+        assert_eq!(pill["skipTaskbar"], true);
     }
 }
 

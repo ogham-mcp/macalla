@@ -1,0 +1,25 @@
+{
+  "_comment": "Synthetic multilingual clips, written and read with macOS say on 2026-12-23 for the Whisper large-v3-turbo against Whisper medium comparison in docs/benchmarks.md. Not the September 2026 clips, which were not kept. The audio is not in git: regenerate it with say -v <voice> -o <id>.aiff and the text below.",
+  "clips": {
+    "de-anna": {
+      "language": "de-DE",
+      "voice": "Anna",
+      "text": "Am Montag fährt Jonas mit dem Zug um 7 Uhr 15 nach München. Er hat 3 Brötchen, einen Kaffee und eine große Flasche Wasser dabei. Seine Schwester Lena wartet am Bahnhof, denn sie möchten zusammen zum Geburtstag ihrer Großmutter gehen, die nächste Woche 85 Jahre alt wird."
+    },
+    "fr-thomas": {
+      "language": "fr-FR",
+      "voice": "Thomas",
+      "text": "Ce matin, Camille a acheté 12 œufs, du pain frais et deux kilos de pêches au marché. Ensuite, elle a pris le métro jusqu'à la gare, où son frère Hugo l'attendait depuis 9 heures. Ils ont déjeuné ensemble dans un petit café près de l'hôpital, puis ils sont rentrés à pied."
+    },
+    "es-monica": {
+      "language": "es-ES",
+      "voice": "Mónica",
+      "text": "El sábado, Lucía y Javier viajaron en autobús a Sevilla para ver a su tía. El viaje duró casi 4 horas y costó 25 euros por persona. Por la tarde pasearon junto al río, comieron churros con chocolate y volvieron a casa después de las 10 de la noche."
+    },
+    "it-alice": {
+      "language": "it-IT",
+      "voice": "Alice",
+      "text": "Giovedì mattina Marco è andato in bicicletta fino all'università, che dista circa 6 chilometri da casa sua. Alle 11 ha incontrato Giulia in biblioteca e insieme hanno studiato per l'esame di storia. Più tardi hanno preso un caffè e due cornetti al bar della piazza, spendendo 5 euro."
+    }
+  }
+}

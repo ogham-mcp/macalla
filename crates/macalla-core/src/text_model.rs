@@ -97,6 +97,33 @@ pub trait ShapedModel: Send + Sync {
     /// Send `instructions` and `text` with `shape`, and return the reply as
     /// JSON text matching it.
     fn complete_shaped(&self, instructions: &str, text: &str, shape: &Shape) -> Result<String>;
+
+    /// [`Self::complete_shaped`], saying [`ShapedReply::NoText`] for an
+    /// answer that came back with no text in it at all, where
+    /// [`Self::complete_shaped`] fails. Every other failure is still an
+    /// error. A backend that cannot tell an answer with no text from other
+    /// failures keeps this default, which never says
+    /// [`ShapedReply::NoText`].
+    fn complete_shaped_or_no_text(
+        &self,
+        instructions: &str,
+        text: &str,
+        shape: &Shape,
+    ) -> Result<ShapedReply> {
+        self.complete_shaped(instructions, text, shape)
+            .map(ShapedReply::Text)
+    }
+}
+
+/// What [`ShapedModel::complete_shaped_or_no_text`] got back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShapedReply {
+    /// The reply, as [`ShapedModel::complete_shaped`] returns it.
+    Text(String),
+    /// An answer came, but with no text in it at all: a server's message
+    /// whose content was null or missing, or held no text part, or a body
+    /// that was not JSON.
+    NoText,
 }
 
 #[cfg(test)]

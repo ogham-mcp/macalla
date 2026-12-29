@@ -1,0 +1,79 @@
+WEBVTT
+
+00:00:00.600 --> 00:00:06.340
+<v Nora>Right, thanks for joining. Today we need to settle the plan for the new onboarding flow.
+
+00:00:06.640 --> 00:00:11.353
+<v Sam>Before we start, can I check that everyone has seen the draft I shared on Monday?
+
+00:00:11.603 --> 00:00:18.001
+<v Tomas>I read it twice. The signup screens look fine, but I have a question about the permissions step.
+
+00:00:18.401 --> 00:00:24.371
+<v Wren>I only skimmed it. The permissions step is the part I want to talk about too.
+
+00:00:24.671 --> 00:01:15.834
+<v Nora>Good. Then let's start there. Tomas, what worries you?
+
+00:01:16.184 --> 00:01:25.000
+<v Tomas>We ask for the microphone, notifications and contacts on the very first screen. Most people will say no to all three.
+
+00:01:25.200 --> 00:01:28.035
+<v Sam>I would ask for each one only when the feature needs it.
+
+00:01:28.335 --> 00:01:33.576
+<v Wren>That is how the older version worked, and it cut refusals by about a third.
+
+00:01:33.826 --> 00:01:39.486
+<v Nora>Fine. So we ask late, one at a time. Does anyone object?
+
+00:01:39.886 --> 00:01:41.556
+<v Tomas>No objection from me.
+
+00:01:41.856 --> 00:01:43.202
+<v Sam>None from me either.
+
+00:01:43.552 --> 00:01:49.585
+<v Wren>Agreed. But it changes the order of the tour, so the design needs another pass.
+
+00:01:49.985 --> 00:01:53.993
+<v Nora>Okay. Tomas, can you take that?
+
+00:01:54.293 --> 00:01:57.625
+<v Tomas>Yes. I can have new screens by Thursday.
+
+00:01:57.875 --> 00:02:00.883
+<v Sam>What about the checklist on the home screen? Does it stay?
+
+00:02:01.333 --> 00:02:04.571
+<v Wren>I would keep it, but shorten it to three items.
+
+00:02:05.071 --> 00:03:04.636
+<v Nora>Let me explain why I think three is the right number. When we tested the long checklist last quarter, people finished the first two items and then stopped. The rest of the list looked like homework. In the interviews, several people told us they felt they were being graded. So I want the list to carry only the things that make the product useful on day one: connect an account, record a first note, and invite one person. Everything else moves into a help section that people can open when they want it. I also want a visible end. When the three items are done, the list disappears and the home screen shows their own notes instead. That small moment tells people they have finished setting up, and it gives the home screen back to the thing they came to do. If the numbers after release say we dropped something important, we can add one item back, but we start small.
+
+00:03:04.986 --> 00:03:09.359
+<v Tomas>That makes sense to me. Can we measure the drop off at each item?
+
+00:03:09.659 --> 00:03:13.057
+<v Sam>I can add the events this week. They are cheap to add.
+
+00:03:13.457 --> 00:03:16.000
+<v Wren>And I will write the copy for the help section.
+
+00:03:16.300 --> 00:03:25.594
+<v Nora>Good. Let's confirm the dates. Design on Thursday, events on Friday, and the copy by next Tuesday.
+
+00:03:25.844 --> 00:03:26.843
+<v Tomas>Works for me.
+
+00:03:27.143 --> 00:03:32.247
+<v Sam>Works for me too. One last thing: who tells the support team?
+
+00:03:32.647 --> 00:03:35.704
+<v Wren>I will. I already have a meeting with them tomorrow.
+
+00:03:36.004 --> 00:03:40.143
+<v Nora>Perfect. Thank you all. That is everything for today.
+
+00:03:40.493 --> 00:03:41.570
+<v Sam>Thanks, everyone.

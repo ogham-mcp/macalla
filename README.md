@@ -6,10 +6,16 @@ Hold a key, say what you want to write, and let go. Your words appear wherever
 you were typing: an email, a document, a chat, a terminal.
 
 Macalla runs on your computer: a Mac, or a Windows PC in beta. Your words stay
-on it unless you turn on something that sends them. Audio is never saved.
-There is no account to make and nothing to pay. If you add a cloud service, it
-uses your own key with that provider. Macalla is open source, under the MIT
-licence.
+on it unless you turn on something that sends them. Dictation audio is never
+saved. A meeting's sound is saved on your computer while it records, and
+deleted once the transcript is ready, or after a week if it can't be heard
+again, unless you keep meeting recordings. There is no account to make and
+nothing to pay. If you add a cloud service, it uses your own key with that
+provider. Macalla is open source, under the MIT licence.
+
+It also records meetings, and lets you summarise them and ask questions about
+them. On a Mac it hears both sides of a call and labels the speakers. On Windows
+it records your microphone only.
 
 *Macalla* is Irish for echo, literally "son of a cliff". Say it "mah-KAL-uh",
 with the stress in the middle.
@@ -25,7 +31,7 @@ and choose **About This Mac**.
 
 1. Download
    [`Macalla_aarch64.dmg`](https://github.com/ogham-mcp/macalla/releases/latest/download/Macalla_aarch64.dmg),
-   about 10 MB. The
+   about 11 MB. The
    [releases page](https://github.com/ogham-mcp/macalla/releases) and
    [macalla.dev](https://macalla.dev) have the same file.
 2. Open the file. A window shows Macalla next to your Applications folder.
@@ -54,7 +60,7 @@ on Windows 11 yet.
 
 1. Download
    [`Macalla_x64-setup.exe`](https://github.com/ogham-mcp/macalla/releases/latest/download/Macalla_x64-setup.exe),
-   about 7 MB, from the
+   about 13 MB, from the
    [releases page](https://github.com/ogham-mcp/macalla/releases).
 2. Open the file. The installer is not signed yet, so Windows shows
    "Windows protected your PC".
@@ -62,8 +68,10 @@ on Windows 11 yet.
 4. Follow the installer. It installs Macalla for your account only. It does
    not ask for an administrator password. If Macalla is open, the installer
    offers to close it first.
-5. Open Macalla from the Start menu. The first time, Macalla downloads its
-   speech model, Parakeet. This download is about 740 MB.
+5. Open Macalla from the Start menu. The first time, a checklist asks which
+   speech model to use and suggests Parakeet, a download of about 740 MB. It
+   also offers the 108 MB model that tells speakers apart. On Windows it
+   labels only recordings you open on the Files page, so you can skip it.
 
 ### Check the download (optional)
 
@@ -105,6 +113,9 @@ checklist tells you which, and ticks each permission when it is on.
 If you turned a permission down, macOS does not ask again. Turn it on in
 System Settings, in the pane that the checklist names.
 
+Meetings ask for one more permission, to record the sound your Mac plays, the
+first time you start one.
+
 If all three permissions are ticked and the shortcut does nothing, quit
 Macalla from its menu bar icon. Then open Macalla again.
 
@@ -115,7 +126,8 @@ Macalla from its menu bar icon. Then open Macalla again.
 3. Speak.
 4. Let go. Macalla pastes the text where the cursor is.
 
-To change the shortcut, open Macalla's settings and use the **Shortcut** card.
+To change the shortcut, open Macalla and use the **Shortcut** card on the
+**Dictation** page.
 
 To discard a dictation before Macalla pastes it, press **Esc** twice in a
 row. You can also click the **×** on the overlay at the bottom of the screen.
@@ -123,12 +135,13 @@ Macalla pastes nothing and keeps nothing.
 
 After a dictation, Macalla waits in the menu bar (on Windows, in the system
 tray). Use its icon to start or
-stop a dictation, choose a microphone, and open the settings or History. To
-start Macalla when you log in, open the settings and turn on **Open Macalla
-when you log in** on the **General** card.
+stop a dictation, choose a microphone, and open Macalla or History. To start
+Macalla when you log in, open Macalla and turn on **Open Macalla when you log
+in** on the **General** page.
 
 [How to use Macalla](docs/using-macalla.md) tells you about the rest: the
-dictionary, Enhancement, History, and how to transcribe files and meetings. If
+dictionary, Enhancement, History, how to record meetings and ask about them,
+and how to transcribe files. If
 something looks wrong, read [Known behaviours](docs/known-behaviours.md). It
 lists what you may see, why it happens and what to do.
 
@@ -212,6 +225,10 @@ toward everyday ones — and each mishears what the other gets right. Read
 | Summarising a transcript file from the CLI | done |
 | Files page in the app: transcribe a recording or open a transcript, tidy it, summarise it | done |
 | Recording a live meeting in the app | done |
+| Meetings library: notes, summaries, search, folders, Ask | done |
+| Speaker labels for calls (Mac) | done |
+| Hearing both sides of a call on Windows | not yet |
+| Graphics card for speech models on Windows, off by default | beta |
 | A signed, notarised download for Apple silicon Macs | done |
 | Global shortcut on Windows | beta |
 | A download for Windows | beta |
@@ -256,7 +273,8 @@ the reference machine. The full tables are in `docs/benchmarks.md`.
 | qwen2.5 0.5B | Ollama, Mac mini M1, 16 GB | 13, 13 | 166, 158 ms |
 | Apple Intelligence, plain text | the reference machine | 11, 11 | 596, 574 ms |
 
-Nothing has been measured on x86, on Linux or on Windows.
+These tables were measured on Macs. Nothing in them was measured on Windows or
+Linux.
 
 ### Known issues
 
@@ -269,12 +287,14 @@ and what to do.
 Not built yet:
 
 - No download for Linux, and no global shortcut there: build from source.
+- On Windows, a meeting does not hear the other side of a call.
 
 ## Design
 
 - On-device by default. Anything that sends your words off the machine, cloud
   transcription or Enhancement on a server elsewhere, is opt-in, off by default,
-  and named on the dictation overlay while it runs.
+  and named where it happens: on the dictation overlay, or on the meeting's page
+  before you ask.
 - No telemetry. Not even anonymous.
 - The core is callable without the hotkey or the UI — the CLI drives the same
   state machine, so it works headless.
@@ -284,7 +304,8 @@ Not built yet:
 ## Building
 
 Requires a stable Rust toolchain. macOS work additionally needs the Command
-Line Tools.
+Line Tools. Building needs cmake and a C++ toolchain. On Windows it also needs
+the Vulkan SDK (`VULKAN_SDK` set; its `glslc` is found through it).
 
 ```sh
 cargo test --workspace
@@ -302,8 +323,18 @@ On Linux and Windows a compressed file needs ffmpeg. Nothing is bundled.
 
 `macalla summarise <file>`, also spelled `summarize`, summarises a meeting
 transcript: key points, decisions and action items, every one quoting the
-transcript. It takes a WebVTT file, which keeps its speakers, or plain text,
-and prints where the transcript goes before anything is sent.
+transcript. It takes a WebVTT or SubRip (`.srt`) file, which keeps its
+speakers, or plain text, and prints where the transcript goes before anything is
+sent. Add `--notes <file>` to send your own notes with it.
+
+`macalla ask <file> "<question>"` puts a question to one transcript. Each point
+of the answer quotes it. The transcript and the question go to the same
+provider as `summarise`, and where they go is printed first. Your notes are not
+sent.
+
+`macalla summarise <file> --follow-up` also prints a draft follow-up message,
+made from the decisions and action items. No model is asked for the draft. It
+does not work with `--json`.
 
 ## Speech models
 
@@ -315,17 +346,21 @@ The app offers these engines:
 | Parakeet TDT 0.6B v3 | downloaded model, 25 languages |
 | Nemotron 3.5 ASR Streaming 0.6B | downloaded model, shows words while you speak |
 | Whisper small.en and medium.en | downloaded models, English |
-| Whisper medium | downloaded model, many languages |
+| Whisper large-v3-turbo | downloaded model, 886 MB, 100 languages |
 | Cohere Transcribe 2 Nano | downloaded model, 527 MB, 14 languages |
 | Cohere Transcribe 2 | downloaded model, 2352 MB, 14 languages |
 | Voxtral Mini 4B Realtime | downloaded model, Mac only, 2830 MB, 13 languages, shows words while you speak |
 
-Whisper large-v3-turbo, and Moonshine, a smaller model for older or low-end
-hardware, may come later.
+Whisper large-v3-turbo took the place of Whisper medium: on the English
+recordings it was measured on, it was as accurate or better. If you used
+Whisper medium, it keeps working until you download Whisper large-v3-turbo,
+which the Models page offers; after that, the page offers to remove the old
+file. Nothing is deleted or downloaded without you. A smaller model for
+older or low-end hardware may come later.
 
 Voxtral Mini 4B Realtime is the largest: about 4.4 GB of memory while you
-dictate, so it is never the default. It is offered on the Mac only, because
-without a graphics card it is slower than speech. Mistral's other Voxtral
+dictate, so it is never the default. It is offered on the Mac only. It has not
+been measured on a Windows graphics card. Mistral's other Voxtral
 models are available through its API: choose Mistral as your cloud
 transcription service, or OpenRouter, with your own key.
 
@@ -358,8 +393,10 @@ obligations in [`MODELS.md`](MODELS.md). Models and model weights Macalla uses:
 | Apple SpeechTranscriber | Apple system component |
 | Parakeet TDT 0.6B v3 | CC-BY-4.0, attribution required |
 | Nemotron 3.5 ASR streaming 0.6B | OpenMDW-1.1 |
-| Whisper small.en, medium.en and medium | Apache-2.0, as the Hugging Face cards for these files and for OpenAI's originals declare (OpenAI's GitHub repository is MIT) |
+| Whisper small.en and medium.en | Apache-2.0, as the Hugging Face cards for these files and for OpenAI's originals declare (OpenAI's GitHub repository is MIT) |
+| Whisper large-v3-turbo | MIT, as OpenAI's model card and the conversion's licence declare |
 | Cohere Transcribe 2 and Cohere Transcribe 2 Nano | Apache-2.0 |
+| Nemotron 3 Diarization, speaker separation | OpenMDW-1.1 |
 | earshot 1.2.2, voice activity detection | MIT OR Apache-2.0 |
 
 ---

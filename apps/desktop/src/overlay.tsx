@@ -494,7 +494,7 @@ function Overlay() {
           : "Not pasted, because another app is in front. History is off, so it was not kept."
         : cloudWaiting
           ? `Waiting for ${cloudWaiting.provider} (${Math.round(cloudWaiting.elapsed_ms / 1000)} s)` +
-            (cloudWaiting.in_history ? ". What this Mac heard is in History." : "")
+            (cloudWaiting.in_history ? ". What this computer heard is in History." : "")
           : capped !== null
             ? `Stopped at the ${limit(capped)} limit. Anything after it was not heard.`
             : enhancing

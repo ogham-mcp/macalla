@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-separation-offer"
+description = "Enables the separation_offer command without any pre-configured scope."
+commands.allow = ["separation_offer"]
+
+[[permission]]
+identifier = "deny-separation-offer"
+description = "Denies the separation_offer command without any pre-configured scope."
+commands.deny = ["separation_offer"]

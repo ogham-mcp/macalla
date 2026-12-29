@@ -233,12 +233,11 @@ impl Anthropic {
             let shown = redacted(&self.url);
             let detail = provider_error::provider_detail(&mut response, parse_anthropic_detail);
             provider_error::debug_provider_message(&shown, &self.model, status, &detail);
-            return Err(self.error(provider_error::status_message(
-                &shown,
-                &self.model,
-                status,
-                &detail,
-            )));
+            return Err(Error::EnhanceRefused {
+                backend: BACKEND_ID,
+                reason: provider_error::reason_for_status(status, &detail),
+                message: provider_error::status_message(&shown, &self.model, status, &detail),
+            });
         }
         // `.reader()` decodes gzip/brotli before read_capped ever sees a
         // byte, so the cap below is on the decoded body -- see
@@ -272,15 +271,15 @@ impl Anthropic {
 
     /// [`Self::request`], with a transport failure (connect, TLS, timeout --
     /// the agent no longer turns a 4xx/5xx into one of these, see
-    /// [`Anthropic::new`]) turned into the same [`Error::Enhance`] shape
-    /// every other failure in this module returns. Never includes the key:
-    /// [`ureq::Error`]'s `Display` never echoes a request header.
+    /// [`Anthropic::new`]) turned into an [`Error::EnhanceRefused`] whose
+    /// reason says which ([`provider_error::reason_for_transport`]). Never
+    /// includes the key: [`ureq::Error`]'s `Display` never echoes a request
+    /// header.
     fn send(&self, body: &Value) -> Result<ureq::http::Response<ureq::Body>> {
-        self.request(body).map_err(|e| {
-            self.error(format!(
-                "the request to {} failed: {e}",
-                redacted(&self.url)
-            ))
+        self.request(body).map_err(|e| Error::EnhanceRefused {
+            backend: BACKEND_ID,
+            reason: provider_error::reason_for_transport(&e),
+            message: format!("the request to {} failed: {e}", redacted(&self.url)),
         })
     }
 
@@ -813,7 +812,40 @@ mod tests {
             .enhance(&item("review the spec"), &[])
             .unwrap_err();
         assert!(!error.to_string().contains("test-key"), "{error}");
+        assert!(
+            matches!(
+                error,
+                Error::EnhanceRefused {
+                    reason: macalla_core::CloudReason::KeyRefused,
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
         server.join().unwrap();
+    }
+
+    #[test]
+    fn a_request_that_reaches_nothing_is_offline() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        let anthropic = Anthropic::new("claude-haiku-4-5", "test-key".into())
+            .with_url(format!("{address}/v1/messages"));
+        let error = anthropic
+            .enhance(&item("review the spec"), &[])
+            .unwrap_err();
+        assert!(!error.to_string().contains("test-key"), "{error}");
+        assert!(
+            matches!(
+                error,
+                Error::EnhanceRefused {
+                    reason: macalla_core::CloudReason::Offline,
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
     }
 
     #[test]

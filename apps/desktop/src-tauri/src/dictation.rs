@@ -28,9 +28,10 @@ use tauri::{AppHandle, Emitter, Manager, Wry};
 
 /// The overlay window's size, matching `tauri.conf.json`. Positioned from
 /// here because where "bottom-centre" is depends on the monitor at the time.
-const OVERLAY_WIDTH: f64 = 360.0;
-const OVERLAY_HEIGHT: f64 = 96.0;
-const OVERLAY_BOTTOM_MARGIN: f64 = 72.0;
+/// The meeting pill reads them too, to keep clear of the overlay (`pill`).
+pub(crate) const OVERLAY_WIDTH: f64 = 360.0;
+pub(crate) const OVERLAY_HEIGHT: f64 = 96.0;
+pub(crate) const OVERLAY_BOTTOM_MARGIN: f64 = 72.0;
 
 /// How often, while idle, to ask whether the system default input has moved.
 /// Two seconds is under what a headset's own ear detection takes to hand the
@@ -230,6 +231,9 @@ pub struct Dictator {
     status: OpenedStatusShared,
     cancel: CancelGate,
     microphone: MicrophoneOwner,
+    /// Lets the shortcut's forwarding thread start, once the windows exist
+    /// ([`Dictator::arm_shortcut`]).
+    arm: Sender<()>,
     /// Whether a model is loading, so a Start or a Toggle sent here can
     /// say so before it waits in the channel ([`send_trigger`]).
     loading: EngineLoading,
@@ -285,6 +289,15 @@ impl MicrophoneOwner {
                 Ok(MicrophoneClaim(self.clone()))
             }
         }
+    }
+
+    /// Whether a dictation or a live meeting holds the microphone now: the
+    /// cheapest sign that one is running, held from the start of a
+    /// dictation's turn to its end and for the whole of a live meeting. Work
+    /// that would compete with either for the processor, such as timing
+    /// how fast this computer runs a model, waits while this is true.
+    pub(crate) fn in_use(&self) -> bool {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).is_some()
     }
 
     /// For a dictation: refused, with the sentence to show, while a live
@@ -662,6 +675,13 @@ impl LentTools {
 }
 
 impl Dictator {
+    /// Let key events from the shortcut start dictations. Called once the
+    /// windows are built, so a dictation never starts before the overlay can
+    /// show. Events before it wait in the listener's own queue, none are lost.
+    pub fn arm_shortcut(&self) {
+        let _ = self.arm.send(());
+    }
+
     /// Hold `shortcut` to dictate from now on, in place of the one in use.
     pub fn apply_shortcut(&self, shortcut: macalla_platform::hotkey::Shortcut) {
         #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -900,8 +920,14 @@ fn with_key_held(
 }
 
 /// Start the dictation thread and the shortcut that drives it.
-pub fn start(app: AppHandle<Wry>, history: HistoryHandle) -> Dictator {
+pub fn start(app: AppHandle<Wry>, history: HistoryHandle, on_card: bool) -> Dictator {
     let (tx, rx) = mpsc::channel();
+    // Held by the shortcut's thread until `Dictator::arm_shortcut`.
+    #[cfg_attr(
+        not(any(target_os = "macos", target_os = "windows")),
+        allow(unused_variables)
+    )]
+    let (arm, arm_rx) = mpsc::channel::<()>();
     let device = DeviceInUse::default();
     let status = OpenedStatusShared::default();
     let held = HeldRow::default();
@@ -1019,6 +1045,7 @@ pub fn start(app: AppHandle<Wry>, history: HistoryHandle) -> Dictator {
                     deadline: thread_deadline,
                     microphone: thread_microphone,
                     loading: thread_loading,
+                    on_card,
                 },
             )
         })
@@ -1035,6 +1062,11 @@ pub fn start(app: AppHandle<Wry>, history: HistoryHandle) -> Dictator {
         std::thread::Builder::new()
             .name("macalla-shortcut".into())
             .spawn(move || {
+                // Not before the windows exist: the overlay must be there to
+                // show, and a failure of the listener needs the main window.
+                if arm_rx.recv().is_err() {
+                    return;
+                }
                 while let Some(event) = listener.recv() {
                     match event {
                         Ok(action) => send_from_trigger(
@@ -1097,6 +1129,7 @@ pub fn start(app: AppHandle<Wry>, history: HistoryHandle) -> Dictator {
         shutdown,
         cancel,
         microphone,
+        arm,
         loading,
         shortcut: ShortcutControl {
             #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -1289,9 +1322,15 @@ fn cloud_config(history: &HistoryHandle) -> Option<macalla_session::choice::Clou
 pub(crate) fn cleanup_config(
     history: &HistoryHandle,
 ) -> Vec<macalla_session::choice::EnhancerChoice> {
+    macalla_session::choice::cleanup_enhancers(&cleanup_choice(history))
+}
+
+/// The stored cleanup choice ([`HistoryHandle::cleanup_choice`]), as the
+/// session names it.
+pub(crate) fn cleanup_choice(history: &HistoryHandle) -> macalla_session::choice::CleanupChoice {
     use crate::history::CleanupChoice as Stored;
-    use macalla_session::choice::{cleanup_enhancers, CleanupChoice};
-    let choice = match history.cleanup_choice() {
+    use macalla_session::choice::CleanupChoice;
+    match history.cleanup_choice() {
         Stored::Off => CleanupChoice::Off,
         Stored::AppleIntelligence => CleanupChoice::AppleIntelligence,
         Stored::Server { address, model } => CleanupChoice::Server { address, model },
@@ -1304,8 +1343,161 @@ pub(crate) fn cleanup_config(
                 })
                 .collect(),
         },
-    };
-    cleanup_enhancers(&choice)
+    }
+}
+
+/// Learn what the stored cleanup choice's models refuse, on a thread of its
+/// own, so the first dictation after picking one does not pay the refused
+/// requests ([`macalla_session::choice::warm_cleanup`]). Run when the person
+/// saves a cleanup choice and once at launch; a model already known sends
+/// nothing, so at launch only one whose saved entry is missing or out of
+/// date is asked. Never runs with cleanup off. What it learns is saved as a
+/// dictation's is; a failure is a log line only, never a notice or a
+/// History row.
+///
+/// One warm-up at a time per process ([`WarmGate`]): a save while one runs
+/// starts no second thread, and the running one goes round once more, so a
+/// member already learned is not probed twice.
+pub(crate) fn warm_cleanup(history: HistoryHandle) {
+    static GATE: WarmGate = WarmGate::new();
+    if !GATE.try_enter() {
+        tracing::debug!("cleanup warm-up already running; it will go round again");
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("macalla-cleanup-warm".into())
+        .spawn(move || {
+            GATE.run(|| {
+                warm_cleanup_with(
+                    &history,
+                    &SystemSecrets::new(),
+                    macalla_session::choice::warm_cleanup,
+                    || history.save_learned(),
+                )
+            });
+        });
+    if let Err(error) = spawned {
+        GATE.leave();
+        tracing::warn!(%error, "could not start the cleanup warm-up");
+    }
+}
+
+/// Lets one warm-up run at a time and folds any asked for meanwhile into one
+/// more round of it, which then reads the stored choice afresh.
+#[derive(Default)]
+struct WarmGate {
+    running: std::sync::atomic::AtomicBool,
+    again: std::sync::atomic::AtomicBool,
+}
+
+impl WarmGate {
+    const fn new() -> Self {
+        Self {
+            running: std::sync::atomic::AtomicBool::new(false),
+            again: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// Ask for a warm-up: `true` when the caller is to start one and then
+    /// [`WarmGate::run`] it, `false` when one is running and will go round
+    /// again.
+    fn try_enter(&self) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.again.store(true, SeqCst);
+        !self.running.swap(true, SeqCst)
+    }
+
+    /// Run `work` for the caller [`WarmGate::try_enter`] let in, once more
+    /// for every round asked for while it ran, then let the next one in. A
+    /// request that lands after it lets go starts its own.
+    ///
+    /// A `work` that panics still lets the gate go as it unwinds, so warming
+    /// is not stopped for the rest of the process.
+    fn run(&self, mut work: impl FnMut()) {
+        use std::sync::atomic::Ordering::SeqCst;
+        /// Lets the gate go if a round unwinds.
+        struct LetGoOnPanic<'a>(&'a WarmGate);
+        impl Drop for LetGoOnPanic<'_> {
+            fn drop(&mut self) {
+                if std::thread::panicking() {
+                    tracing::warn!(
+                        "a cleanup warm-up panicked; the next save or launch tries again"
+                    );
+                    self.0.leave();
+                }
+            }
+        }
+        let _let_go = LetGoOnPanic(self);
+        loop {
+            self.again.store(false, SeqCst);
+            work();
+            self.running.store(false, SeqCst);
+            if !self.finish() {
+                return;
+            }
+        }
+    }
+
+    /// After a round has let the gate go: whether this thread goes round
+    /// again, holding the gate. A round asked for after the gate was let go
+    /// is run by its asker; one asked for before is this thread's, unless
+    /// someone has taken the gate since.
+    fn finish(&self) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.again.load(SeqCst) && !self.running.swap(true, SeqCst)
+    }
+
+    /// Give up a warm-up [`WarmGate::try_enter`] let in that never started.
+    fn leave(&self) {
+        self.running
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// [`warm_cleanup`]'s work, with the warm-up and the save passed in so a
+/// test sends nothing and never reaches the keychain.
+fn warm_cleanup_with(
+    history: &HistoryHandle,
+    keys: &dyn SecretStore,
+    warm: impl FnOnce(
+        &dyn Fn() -> macalla_session::choice::CleanupChoice,
+        &dyn SecretStore,
+    ) -> Vec<macalla_session::choice::WarmedCleanup>,
+    save: impl FnOnce(),
+) {
+    use macalla_session::choice::{CleanupChoice, CleanupWarm};
+    if cleanup_choice(history) == CleanupChoice::Off {
+        return;
+    }
+    let mut learned = false;
+    // The stored choice is read again before each member, so one unticked
+    // or a cleanup turned off meanwhile is not asked.
+    for warmed in warm(&|| cleanup_choice(history), keys) {
+        let provider = warmed.provider;
+        match &warmed.outcome {
+            CleanupWarm::Learned => {
+                learned = true;
+                tracing::info!(provider = ?provider, model = %warmed.model, "cleanup warm-up: learned");
+            }
+            CleanupWarm::AlreadyKnown
+            | CleanupWarm::NothingToLearn
+            | CleanupWarm::NoLongerChosen => tracing::debug!(
+                provider = ?provider,
+                model = %warmed.model,
+                outcome = ?warmed.outcome,
+                "cleanup warm-up: nothing sent"
+            ),
+            CleanupWarm::Failed(error) => tracing::info!(
+                provider = ?provider,
+                model = %warmed.model,
+                %error,
+                "cleanup warm-up failed; the first dictation finds out instead"
+            ),
+        }
+    }
+    if learned {
+        save();
+    }
 }
 
 /// The notice for a session whose cleanup is not cleaning: nothing built, or
@@ -1603,10 +1795,11 @@ pub struct OpenedStatus {
     /// when transcription opened as chosen.
     pub transcription_reason: Option<String>,
     /// The Enhancement card's own sentence, from [`cleanup_notice`] (a
-    /// `CleanupNotice::Failed` or `NotReady`) or the partial-pool sentence
-    /// built from [`crate::say::say`] -- the page's text is always one of
-    /// these existing sentences, never a new one. `None` when Enhancement
-    /// opened exactly as chosen, or is off.
+    /// `CleanupNotice::Failed` or `NotReady`), the partial-pool sentence
+    /// built from [`crate::say::say`], or, after a dictation whose provider
+    /// refused the key or the account, or its credit,
+    /// [`enhancement_refused_card`]'s.
+    /// `None` when Enhancement opened exactly as chosen, or is off.
     pub enhancement_reason: Option<String>,
     /// The raw material behind `transcription_issue`, kept so
     /// [`overlay_line_now`] can [`IssueParts::merge`] it with Enhancement's
@@ -1622,9 +1815,25 @@ pub struct OpenedStatus {
     /// frontend.
     #[serde(skip)]
     cleanup_whole: bool,
+    /// Whether `enhancement_reason` is a refusal a dictation met
+    /// ([`with_enhancement_refused`]) rather than what this open or swap
+    /// left. Never sent to the frontend.
+    #[serde(skip)]
+    enhancement_refused: bool,
+    /// The on-device engine the open session runs, by registry id: the
+    /// whole dictation's, or the live preview's beside a cloud provider.
+    /// `None` when no session opened. Read by the Models page so a model
+    /// still loaded is never removed. Never sent to the frontend.
+    #[serde(skip)]
+    local_engine: Option<&'static str>,
 }
 
 impl OpenedStatus {
+    /// See the `local_engine` field.
+    pub fn local_engine(&self) -> Option<&'static str> {
+        self.local_engine
+    }
+
     /// See the `cleanup_whole` field. Read by the Models page's commands to
     /// skip a cleanup rebuild that would change nothing.
     pub fn cleanup_whole(&self) -> bool {
@@ -1965,6 +2174,8 @@ fn status_for(
         enhancement_reason: cleanup.reason,
         transcription_parts: transcription_issue,
         cleanup_whole: cleanup_whole(session.cleanup_now(), session.cleanup_error()),
+        enhancement_refused: false,
+        local_engine: Some(session.local_engine_id()),
     }
 }
 
@@ -2173,7 +2384,7 @@ fn opened_status(
             transcription: crate::say::engine_name(session.engine_id()),
             // Never `session.cleanup_destination()`: with no on-device
             // engine to preview with, `Session::dictate` refuses outright,
-            // so Enhancement is not in use whatever it built. App.tsx's pool
+            // so Enhancement is not in use whatever it built. `pages/ModelsPage.tsx`'s pool
             // button reads `enhancement` unset as "Saved", not "In use".
             enhancement: None,
             transcription_issue: None,
@@ -2182,6 +2393,8 @@ fn opened_status(
             enhancement_reason: None,
             transcription_parts: IssueParts::default(),
             cleanup_whole: false,
+            enhancement_refused: false,
+            local_engine: Some(session.local_engine_id()),
         },
         Opened::Failed(message) => OpenedStatus {
             transcription: String::new(),
@@ -2192,6 +2405,8 @@ fn opened_status(
             enhancement_reason: None,
             transcription_parts: IssueParts::default(),
             cleanup_whole: false,
+            enhancement_refused: false,
+            local_engine: None,
         },
     }
 }
@@ -2309,6 +2524,7 @@ fn late_to_history(
         ),
     }
     history.replace_document(row, &done.document);
+    history.save_learned();
 }
 
 /// Keep what the on-device engine heard in History as a cloud request goes
@@ -2662,17 +2878,17 @@ fn cloud_fallback_notice(
     const LOCAL: &str = "Choose a local engine under Transcription on the Models page.";
     if let Error::CloudNotCompiledIn = error {
         // This build has no cloud transcription at all, so the shared
-        // "{reason}, so dictation is using {engine} on this Mac." template
+        // "{reason}, so dictation is using {engine} on this computer." template
         // would read as "does not include ElevenLabs, so dictation is..."
         // and hide that no cloud provider was ever an option here. Fold the
         // fallback into the same sentence instead: "This build of Macalla
         // does not include cloud transcription, so ElevenLabs is not
-        // available and dictation is using Apple Speech on this Mac.
+        // available and dictation is using Apple Speech on this computer.
         // Choose a local engine under Transcription on the Models page."
         return format!(
             "This build of Macalla does not include cloud transcription, so \
              {provider_name} is not available and dictation is using {engine_name} on this \
-             Mac. {LOCAL}"
+             computer. {LOCAL}"
         );
     }
     let (reason, advice) = match error {
@@ -2698,7 +2914,7 @@ fn cloud_fallback_notice(
     // that one case needs capitalising on the way out -- a real provider
     // name (a proper noun) is already capitalised and this is a no-op for it.
     let reason = capitalise_first(&reason);
-    format!("{reason}, so dictation is using {engine_name} on this Mac. {advice}")
+    format!("{reason}, so dictation is using {engine_name} on this computer. {advice}")
 }
 
 /// Capitalise only the first character, leaving the rest alone. Unlike
@@ -2984,7 +3200,12 @@ fn open_and_lend(
 /// Open the session, arm it, and say which device it is on. Loading a model
 /// can take seconds -- the first Parakeet load on a machine compiles its
 /// shaders and takes around ten -- so the window is told it is preparing,
-/// and that it is idle again, whichever way it went.
+/// and that it is idle again, whichever way it went. `warm_up` is true for
+/// every open while the graphics card is fenced, so a newly loaded model's
+/// fence ends in its open rather than at the next dictation.
+// The run loop's own state, passed as it is rather than bundled for one
+// function, as `files.rs` does for its pass.
+#[allow(clippy::too_many_arguments)]
 fn open_session(
     app: &AppHandle<Wry>,
     config: &Config,
@@ -2993,10 +3214,19 @@ fn open_session(
     lent: &LentTools,
     keys: &dyn SecretStore,
     loading: &EngineLoading,
+    warm_up: bool,
 ) -> Option<Session> {
     let opened = open_and_lend(
         app,
-        || loading.during(|on_load| try_open_reporting(config, keys, on_load)),
+        || {
+            loading.during(|on_load| {
+                let opened = try_open_reporting(config, keys, on_load);
+                warm_up_on_card(warm_up, &opened, on_load, |session| {
+                    session.warm_up().map_err(|e| e.to_string())
+                });
+                opened
+            })
+        },
         |opened| status.set(app, opened_status(opened, &config.cleanup)),
         lent,
     );
@@ -3254,6 +3484,34 @@ impl EngineLoading {
     }
 }
 
+/// An open's warm-up, called inside that open's loading state
+/// with its `on_load`: when the graphics card is fenced ([`crate::gpu`]),
+/// the session that opened is run once with `warm`, which ends its model's
+/// fence, the load said again so a press meanwhile is told the model is
+/// loading. Before the open ends, so the window stays "preparing", and
+/// nothing that waits for the open (the Files page's jobs, the separator's
+/// warm-up) runs on the card alongside it.
+fn warm_up_on_card(
+    on_card: bool,
+    opened: &Opened,
+    on_load: &mut dyn FnMut(&macalla_session::EngineLoad),
+    warm: impl FnOnce(&Session) -> Result<std::time::Duration, String>,
+) {
+    crate::gpu::after_open(on_card, || {
+        let session = match opened {
+            Opened::Ready(session) | Opened::LocalFallback { session, .. } => session,
+            Opened::PreviewMissing(_) | Opened::Failed(_) => {
+                return Err("no on-device session opened".into())
+            }
+        };
+        on_load(&macalla_session::EngineLoad {
+            engine: session.local_engine_id(),
+            reason: macalla_session::LoadReason::Open,
+        });
+        warm(session)
+    });
+}
+
 /// A dictation turn that ends before "listening": if the overlay may still
 /// say a model is loading -- told by any press, or shown by this turn's
 /// reload -- take it down with `hide`, or it says so for good.
@@ -3435,6 +3693,9 @@ struct Shared {
     microphone: MicrophoneOwner,
     /// Set while an open loads a model, for the triggers to read.
     loading: EngineLoading,
+    /// Whether every open runs its model once: the graphics card is fenced
+    /// ([`crate::gpu::after_open`]).
+    on_card: bool,
 }
 
 /// Say, on the overlay and the page, why a dictation trigger did nothing:
@@ -3554,6 +3815,7 @@ fn run(
         deadline,
         microphone,
         loading,
+        on_card,
     } = shared;
     // The app's own dictionary, not the working directory's. Seeded on the
     // first run; a failure here is logged and the session runs without one
@@ -3590,7 +3852,11 @@ fn run(
     let keys = SystemSecrets::new();
     // None when the engine cannot open -- off macOS, that is a model not yet
     // downloaded. The thread stays, so a download can bring it up.
-    let mut session = open_session(&app, &config, &device, &status, &lent, &keys, &loading);
+    // Every open runs its model once on a fenced graphics card before it
+    // ends (`warm_up_on_card`); this one before the loop takes any press.
+    let mut session = open_session(
+        &app, &config, &device, &status, &lent, &keys, &loading, on_card,
+    );
     let mut switch_after = false;
     // Triggers the last dictation held back for after it: a press during its
     // wait, and whatever came behind it. Read before the channel.
@@ -3642,7 +3908,9 @@ fn run(
             // alive past the drop. A file already running keeps its own.
             lent.set(None);
             drop(session.take()); // the old model goes before the new one loads
-            session = open_session(&app, &config, &device, &status, &lent, &keys, &loading);
+            session = open_session(
+                &app, &config, &device, &status, &lent, &keys, &loading, on_card,
+            );
             let kept = match (session.as_ref(), carried) {
                 (Some(session), Some(held)) => session.keep_held(held),
                 _ => false,
@@ -3731,7 +3999,9 @@ fn run(
             if !session.as_ref().is_some_and(Session::can_dictate) {
                 lent.set(None);
                 drop(session.take());
-                session = open_session(&app, &config, &device, &status, &lent, &keys, &loading);
+                session = open_session(
+                    &app, &config, &device, &status, &lent, &keys, &loading, on_card,
+                );
             }
             continue;
         }
@@ -3887,7 +4157,7 @@ fn run(
             // No dictation follows to send its own `idle` -- unlike the
             // post-dictation cleanup swap, applying this in place is the
             // only thing this turn does, so the Models page's refresh,
-            // which only reads `dictation-state: idle` (App.tsx), needs
+            // which only reads `dictation-state: idle` (`pages/FilesPage.tsx`), needs
             // this to know a swap happened.
             let _ = app.emit("dictation-state", "idle");
             continue;
@@ -4350,6 +4620,9 @@ fn run(
                             &dictation,
                             session.engine_id_for(&dictation),
                         );
+                        // After the paste and the row: what the enhancement
+                        // request taught is kept whether or not a row was.
+                        history.save_learned();
                         // A request that failed or ran out of time leaves its
                         // recording with the session; this row is the one History
                         // offers to send it again from. With no row -- History off,
@@ -4426,13 +4699,38 @@ fn run(
                         // time out or fail). Not when the wait was cut
                         // short on purpose -- a press, or a provider switched away
                         // from -- and not while closing (`enhancement_missed`).
-                        if let Some(missed) = enhancement_missed(
+                        let missed = enhancement_missed(
                             dictation.enhancement,
                             enhancing_with.as_ref(),
                             inserted,
                             pending.closed || quitting.load(Ordering::Relaxed),
                             late_kept,
-                        ) {
+                        );
+                        // A key, account or credit the provider refused is said on
+                        // the Models page's Enhancement card too, pasted or not,
+                        // until Enhancement answers again or is rebuilt
+                        // (`refusal_status`).
+                        let card = enhancement_refused_card(
+                            dictation.enhancement,
+                            enhancing_with.as_ref(),
+                        );
+                        let refusal = refusal_status(
+                            card.as_deref(),
+                            dictation.enhancement,
+                            status.get().is_some_and(|s| s.enhancement_refused),
+                        );
+                        match refusal {
+                            RefusalStatus::Show(notice) => {
+                                if let Some(current) = status.get() {
+                                    status.set(&app, with_enhancement_refused(current, notice));
+                                }
+                            }
+                            RefusalStatus::Clear => {
+                                publish_cleanup_swap(&app, &status, session, &config.cleanup);
+                            }
+                            RefusalStatus::Keep => {}
+                        }
+                        if let Some(missed) = missed {
                             let _ = app.emit("dictation-enhancement-missed", missed);
                             show_overlay(&app);
                             hide_notice_later(&app, &overlay_shown);
@@ -4632,6 +4930,10 @@ struct EnhancementMissed {
     /// An enhanced text is still on its way: if that request finishes, it
     /// replaces the pasted text in History; it can still time out or fail.
     in_history: bool,
+    /// The whole sentence to show instead, when the provider refused the key
+    /// or the account, or its credit ([`enhancement_refused_notice`]); `None`
+    /// otherwise.
+    notice: Option<String>,
 }
 
 /// [`EnhancingKind`] for `with`, and the provider's display name when it is
@@ -4675,18 +4977,112 @@ fn enhancement_missed(
     if !inserted || closing {
         return None;
     }
-    let reason = match outcome? {
+    let outcome = outcome?;
+    let reason = match outcome {
         EnhancementOutcome::OutOfTime => MissedReason::OutOfTime,
-        EnhancementOutcome::Failed => MissedReason::Failed,
+        EnhancementOutcome::Failed(_) => MissedReason::Failed,
         EnhancementOutcome::Applied | EnhancementOutcome::Skipped => return None,
     };
-    let (with, provider) = enhancing_names(with?);
+    let with = with?;
+    let notice = enhancement_refused_notice(outcome, with);
+    let (with, provider) = enhancing_names(with);
     Some(EnhancementMissed {
         reason,
         with,
         provider,
         in_history: reason == MissedReason::OutOfTime && late_kept,
+        notice,
     })
+}
+
+/// Who refused a dictation's Enhancement request, by display name, and why:
+/// the pool member that refused it when there is one, otherwise the provider
+/// Enhancement was with. `None` for any outcome but a sorted failure, and
+/// when Enhancement was not with a provider: a person's own server or Apple
+/// Intelligence holds no key the Models page's Providers card can fix. Which
+/// reasons get words is the catalogue's to say (`cloud_words.rs`).
+fn enhancement_refusal(
+    outcome: macalla_session::EnhancementOutcome,
+    with: Option<&macalla_session::EnhancingWith>,
+) -> Option<(&str, macalla_core::CloudReason)> {
+    let macalla_session::EnhancementOutcome::Failed(Some(refusal)) = outcome else {
+        return None;
+    };
+    let id = match (refusal.provider, with) {
+        (Some(id), _) => id,
+        (None, Some(macalla_session::EnhancingWith::Provider(id))) => id.as_str(),
+        (None, _) => return None,
+    };
+    let name = macalla_session::providers::find(id).map_or(id, |p| p.name);
+    Some((name, refusal.reason))
+}
+
+/// The overlay's sentence for an Enhancement request a provider refused for
+/// its key, its account or its credit
+/// ([`crate::cloud_words::enhancement_refused`]), from
+/// [`enhancement_refusal`]. Passing trouble (a rate limit, the provider's
+/// side, a timeout, no connection) keeps the plain "Pasted without
+/// Enhancement." it had.
+fn enhancement_refused_notice(
+    outcome: macalla_session::EnhancementOutcome,
+    with: &macalla_session::EnhancingWith,
+) -> Option<String> {
+    let (name, why) = enhancement_refusal(outcome, Some(with))?;
+    crate::cloud_words::enhancement_refused(name, why)
+}
+
+/// The Models page's Enhancement card sentence for the same refusal
+/// ([`crate::cloud_words::enhancement_request_refused`]), from the outcome
+/// alone: a refusal on a dictation that was not pasted, or one finished
+/// while closing, still reaches the card, which claims nothing about the
+/// paste.
+fn enhancement_refused_card(
+    outcome: Option<macalla_session::EnhancementOutcome>,
+    with: Option<&macalla_session::EnhancingWith>,
+) -> Option<String> {
+    let (name, why) = enhancement_refusal(outcome?, with)?;
+    crate::cloud_words::enhancement_request_refused(name, why)
+}
+
+/// What a finished dictation does to the Enhancement card's sentence on the
+/// Models page.
+#[derive(Debug, PartialEq, Eq)]
+enum RefusalStatus {
+    /// Show this refusal ([`with_enhancement_refused`]).
+    Show(String),
+    /// Enhancement answered again after a refusal was shown: put back what
+    /// the session's own state says ([`publish_cleanup_swap`]).
+    Clear,
+    /// Leave it as it is.
+    Keep,
+}
+
+/// [`RefusalStatus`] from this dictation's refusal sentence for the card, if
+/// it had one ([`enhancement_refused_card`]), its outcome, and whether the card shows
+/// a refusal now. A refusal stays shown through passing trouble and through
+/// a dictation that was not waited for, since its key is still the one that
+/// was refused; only an answer clears it, as does any rebuild of cleanup,
+/// such as saving a new key. Pure, so a test drives every case.
+fn refusal_status(
+    notice: Option<&str>,
+    outcome: Option<macalla_session::EnhancementOutcome>,
+    showing: bool,
+) -> RefusalStatus {
+    match (notice, outcome) {
+        (Some(notice), _) => RefusalStatus::Show(notice.to_string()),
+        (None, Some(macalla_session::EnhancementOutcome::Applied)) if showing => {
+            RefusalStatus::Clear
+        }
+        _ => RefusalStatus::Keep,
+    }
+}
+
+/// `status` with `notice` as the Enhancement card's sentence, marked as a
+/// refusal so the next answer puts back what was there ([`refusal_status`]).
+fn with_enhancement_refused(mut status: OpenedStatus, notice: String) -> OpenedStatus {
+    status.enhancement_reason = Some(notice);
+    status.enhancement_refused = true;
+    status
 }
 
 /// The sentence for a cloud request that neither answered nor was given up
@@ -4767,6 +5163,151 @@ fn engine_fault_notice(cloud: Option<&CloudResult>, fault: &macalla_core::Error)
 mod tests {
     use super::*;
     use macalla_session::CloudFailure;
+
+    // ------------------------------------------------------ warm_cleanup
+
+    fn warmed(
+        outcome: macalla_session::choice::CleanupWarm,
+    ) -> macalla_session::choice::WarmedCleanup {
+        macalla_session::choice::WarmedCleanup {
+            provider: None,
+            model: "m".into(),
+            outcome,
+        }
+    }
+
+    #[test]
+    fn a_warm_up_asked_for_while_one_runs_is_folded_into_it() {
+        let gate = WarmGate::default();
+        assert!(gate.try_enter(), "the first warm-up starts");
+        let runs = std::cell::Cell::new(0);
+        gate.run(|| {
+            runs.set(runs.get() + 1);
+            if runs.get() == 1 {
+                // A second save while the first runs starts no second
+                // thread, and the first runs once more for it.
+                assert!(!gate.try_enter());
+                assert!(!gate.try_enter());
+            }
+        });
+        assert_eq!(runs.get(), 2, "two saves during one run are one more run");
+
+        // Once it has finished, the next one starts again.
+        assert!(gate.try_enter());
+        let runs = std::cell::Cell::new(0);
+        gate.run(|| runs.set(runs.get() + 1));
+        assert_eq!(runs.get(), 1);
+        assert!(gate.try_enter());
+    }
+
+    #[test]
+    fn a_round_ends_when_someone_else_took_the_gate_after_it_let_go() {
+        use std::sync::atomic::Ordering::SeqCst;
+        // A round asked for during the work, then another asker who took
+        // the gate the moment it was let go: that asker runs it, not this
+        // thread.
+        let gate = WarmGate::default();
+        assert!(gate.try_enter());
+        gate.again.store(false, SeqCst);
+        assert!(!gate.try_enter(), "asked for during the work");
+        gate.running.store(false, SeqCst);
+        assert!(gate.try_enter(), "taken the moment it was let go");
+        assert!(!gate.finish());
+
+        // Asked for during the work and no one took it since: this thread
+        // goes round again, holding the gate.
+        let gate = WarmGate::default();
+        assert!(gate.try_enter());
+        gate.again.store(false, SeqCst);
+        assert!(!gate.try_enter());
+        gate.running.store(false, SeqCst);
+        assert!(gate.finish());
+        assert!(gate.running.load(SeqCst));
+
+        // Nothing asked for: done.
+        let gate = WarmGate::default();
+        assert!(gate.try_enter());
+        gate.again.store(false, SeqCst);
+        gate.running.store(false, SeqCst);
+        assert!(!gate.finish());
+    }
+
+    #[test]
+    fn a_warm_up_that_panics_lets_the_next_one_in() {
+        let gate = WarmGate::default();
+        assert!(gate.try_enter());
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            gate.run(|| panic!("a warm-up that panics"))
+        }));
+        assert!(unwound.is_err());
+        assert!(gate.try_enter(), "warming is not stopped for the process");
+    }
+
+    #[test]
+    fn cleanup_off_is_never_warmed() {
+        let history = HistoryHandle::in_memory_for_test();
+        warm_cleanup_with(
+            &history,
+            &macalla_platform::secrets::MemoryStore::new(),
+            |_, _| panic!("nothing is warmed with cleanup off"),
+            || panic!("nothing is saved"),
+        );
+    }
+
+    #[test]
+    fn the_stored_choice_is_warmed_and_saved_only_once_something_was_learned() {
+        use macalla_session::choice::{CleanupChoice, CleanupWarm};
+        let history = HistoryHandle::in_memory_for_test();
+        history
+            .set_cleanup_choice(&crate::history::CleanupChoice::Server {
+                address: "http://127.0.0.1:9".into(),
+                model: "m".into(),
+            })
+            .unwrap();
+        let keys = macalla_platform::secrets::MemoryStore::new();
+        let stored = CleanupChoice::Server {
+            address: "http://127.0.0.1:9".into(),
+            model: "m".into(),
+        };
+
+        let saved = std::cell::Cell::new(0);
+        warm_cleanup_with(
+            &history,
+            &keys,
+            |chosen, _| {
+                assert_eq!(chosen(), stored);
+                // The warm-up reads the stored choice afresh each time.
+                history
+                    .set_cleanup_choice(&crate::history::CleanupChoice::Off)
+                    .unwrap();
+                assert_eq!(chosen(), CleanupChoice::Off);
+                history
+                    .set_cleanup_choice(&crate::history::CleanupChoice::Server {
+                        address: "http://127.0.0.1:9".into(),
+                        model: "m".into(),
+                    })
+                    .unwrap();
+                vec![warmed(CleanupWarm::Learned)]
+            },
+            || saved.set(saved.get() + 1),
+        );
+        assert_eq!(saved.get(), 1);
+
+        for outcome in [
+            CleanupWarm::AlreadyKnown,
+            CleanupWarm::NothingToLearn,
+            CleanupWarm::Failed(macalla_session::Error::NeedsKey {
+                provider: "mistral".into(),
+            }),
+        ] {
+            warm_cleanup_with(
+                &history,
+                &keys,
+                move |_, _| vec![warmed(outcome)],
+                || panic!("nothing new to save"),
+            );
+        }
+    }
 
     /// [`try_open_reporting`] with nothing to tell.
     fn try_open(config: &Config, keys: &dyn SecretStore) -> Opened {
@@ -5138,7 +5679,7 @@ mod tests {
         );
         assert_eq!(
             notice,
-            "ElevenLabs has no key saved, so dictation is using Apple Speech on this Mac. Add \
+            "ElevenLabs has no key saved, so dictation is using Apple Speech on this computer. Add \
              the key again under Providers on the Models page, or choose another provider."
         );
     }
@@ -5155,8 +5696,9 @@ mod tests {
         );
         assert_eq!(
             notice,
-            "ElevenLabs's key could not be read, so dictation is using Apple Speech on this Mac. \
-             Add the key again under Providers on the Models page, or choose another provider."
+            "ElevenLabs's key could not be read, so dictation is using Apple Speech on this \
+             computer. Add the key again under Providers on the Models page, or choose \
+             another provider."
         );
     }
 
@@ -5170,7 +5712,7 @@ mod tests {
         assert_eq!(
             notice,
             "This build of Macalla does not include cloud transcription, so ElevenLabs is not \
-             available and dictation is using Apple Speech on this Mac. Choose a local engine \
+             available and dictation is using Apple Speech on this computer. Choose a local engine \
              under Transcription on the Models page."
         );
     }
@@ -5186,7 +5728,7 @@ mod tests {
         ] {
             let notice = cloud_fallback_notice("ElevenLabs", "Apple Speech", &error);
             assert!(
-                notice.ends_with("on this Mac. Choose another provider."),
+                notice.ends_with("on this computer. Choose another provider."),
                 "{error:?}: {notice}"
             );
             assert!(!notice.contains("Add the key again"), "{error:?}: {notice}");
@@ -5233,7 +5775,7 @@ mod tests {
                     notice,
                     format!(
                         "This build of Macalla does not include cloud transcription, so \
-                         ElevenLabs is not available and dictation is using {} on this Mac. \
+                         ElevenLabs is not available and dictation is using {} on this computer. \
                          Choose a local engine under Transcription on the Models page.",
                         engine.name
                     )
@@ -6549,6 +7091,85 @@ mod tests {
     }
 
     #[test]
+    fn a_press_during_the_graphics_card_warm_up_is_told_the_model_is_loading() {
+        let loading = EngineLoading::default();
+        let opened = Opened::Ready(fake_session());
+        let mut warmed = 0;
+        loading.during(|on_load| {
+            warm_up_on_card(true, &opened, on_load, |_| {
+                warmed += 1;
+                assert_eq!(
+                    loading.now(),
+                    Some(EngineLoadingView {
+                        engine: "fake".into(),
+                        reason: LoadReasonView::Open,
+                    }),
+                    "the open's own loading state, while the warm-up runs"
+                );
+                assert!(loading.tell_if_loading(Command::Start, false, |_| {}));
+                Ok(std::time::Duration::from_millis(1))
+            });
+        });
+        assert_eq!(warmed, 1);
+        assert!(
+            loading.now().is_none(),
+            "the open, warm-up and all, is over"
+        );
+        assert!(loading.take_shown(), "the press's line is left to hide");
+    }
+
+    #[test]
+    fn no_warm_up_off_the_card_or_without_a_session() {
+        let loading = EngineLoading::default();
+        loading.during(|on_load| {
+            warm_up_on_card(false, &Opened::Ready(fake_session()), on_load, |_| {
+                panic!("not on the card")
+            });
+            warm_up_on_card(true, &Opened::Failed("no model".into()), on_load, |_| {
+                panic!("no session to warm")
+            });
+        });
+    }
+
+    /// Every open warms up while the card is fenced (the launch, an engine
+    /// switch, a download landing), so no new model's fence waits for a
+    /// dictation; the launch one comes before the loop takes any press.
+    #[test]
+    fn every_open_warms_up_on_the_card_and_the_first_comes_before_the_loop() {
+        let code = include_str!("dictation.rs");
+        let production = &code[..code.find("\n#[cfg(test)]").expect("the test module")];
+        assert_eq!(
+            production.matches("crate::gpu::after_open(").count(),
+            1,
+            "one warm-up"
+        );
+        let open = body_of("\nfn open_session(");
+        assert!(
+            open.contains("warm_up_on_card(warm_up, &opened, on_load, |session|"),
+            "inside the open's loading state: {open}"
+        );
+        let run = body_of("\nfn run(");
+        let first = run.find("open_session(").expect("the first open");
+        let looped = run.find("loop {").expect("the loop");
+        assert!(first < looped, "the first open is before the loop");
+        let calls: Vec<&str> = run
+            .match_indices("open_session(")
+            .map(|(at, _)| {
+                run[at..at + run[at..].find(")").unwrap()]
+                    .trim_end()
+                    .trim_end_matches(',')
+            })
+            .collect();
+        assert_eq!(calls.len(), 3, "{calls:?}");
+        for call in &calls {
+            assert!(
+                call.ends_with("on_card"),
+                "every open warms up on the card: {call}"
+            );
+        }
+    }
+
+    #[test]
     fn only_a_press_or_a_click_that_starts_is_told_and_never_while_quitting() {
         let loading = EngineLoading::default();
         let open = slow_open(&loading, "fake", std::time::Duration::from_millis(300));
@@ -6798,7 +7419,7 @@ mod tests {
     fn every_open_reports_its_load_to_the_triggers() {
         let body = body_of("\nfn open_session(");
         assert!(
-            body.contains("loading.during(|on_load| try_open_reporting(config, keys, on_load))"),
+            body.contains("let opened = try_open_reporting(config, keys, on_load);"),
             "{body}"
         );
         let send = body_of("\nimpl Dictator {");
@@ -10562,6 +11183,7 @@ mod shutdown {
                 with: EnhancingKind::Provider,
                 provider: Some("OpenAI".into()),
                 in_history: true,
+                notice: None,
             })
             .unwrap(),
             serde_json::json!({
@@ -10569,6 +11191,7 @@ mod shutdown {
                 "with": "provider",
                 "provider": "OpenAI",
                 "in_history": true,
+                "notice": null,
             })
         );
         assert_eq!(
@@ -10650,6 +11273,7 @@ mod shutdown {
                 with: EnhancingKind::Server,
                 provider: None,
                 in_history,
+                notice: None,
             })
         };
         // (outcome, inserted, closing, late_kept) -> note.
@@ -10674,14 +11298,14 @@ mod shutdown {
             ),
             // Failed: nothing more is coming, whatever was kept.
             (
-                Some(EnhancementOutcome::Failed),
+                Some(EnhancementOutcome::Failed(None)),
                 true,
                 false,
                 true,
                 missed(MissedReason::Failed, false),
             ),
             (
-                Some(EnhancementOutcome::Failed),
+                Some(EnhancementOutcome::Failed(None)),
                 true,
                 false,
                 false,
@@ -10696,10 +11320,22 @@ mod shutdown {
                 true,
                 None,
             ),
-            (Some(EnhancementOutcome::Failed), false, false, false, None),
+            (
+                Some(EnhancementOutcome::Failed(None)),
+                false,
+                false,
+                false,
+                None,
+            ),
             // Closing: no one is left to read it.
             (Some(EnhancementOutcome::OutOfTime), true, true, true, None),
-            (Some(EnhancementOutcome::Failed), true, true, false, None),
+            (
+                Some(EnhancementOutcome::Failed(None)),
+                true,
+                true,
+                false,
+                None,
+            ),
             // Cut short by a press or a provider switched away from, applied,
             // or Enhancement off.
             (Some(EnhancementOutcome::Skipped), true, false, true, None),
@@ -10720,10 +11356,162 @@ mod shutdown {
             );
         }
         assert_eq!(
-            enhancement_missed(Some(EnhancementOutcome::Failed), None, true, false, false),
+            enhancement_missed(
+                Some(EnhancementOutcome::Failed(None)),
+                None,
+                true,
+                false,
+                false
+            ),
             None,
             "with Enhancement off there is nothing to have missed"
         );
+    }
+
+    #[test]
+    fn a_refused_key_is_said_on_the_overlay_naming_the_provider_that_refused_it() {
+        use macalla_core::CloudReason;
+        use macalla_session::{EnhancementOutcome, EnhancementRefusal, EnhancingWith};
+        let refused = |reason, provider| {
+            Some(EnhancementOutcome::Failed(Some(EnhancementRefusal {
+                reason,
+                provider,
+            })))
+        };
+        let mistral = EnhancingWith::Provider("mistral".into());
+        let said = |outcome, with: &EnhancingWith| {
+            enhancement_missed(outcome, Some(with), true, false, false).and_then(|m| m.notice)
+        };
+        let key = said(refused(CloudReason::KeyRefused, None), &mistral).expect("said");
+        assert_eq!(
+            key,
+            crate::cloud_words::enhancement_refused("Mistral", CloudReason::KeyRefused).unwrap()
+        );
+        // A pool names the member that refused, not the first ticked.
+        let pooled = said(
+            refused(CloudReason::OutOfCredit, Some("anthropic")),
+            &mistral,
+        )
+        .expect("said");
+        assert!(pooled.starts_with("Anthropic refused"), "{pooled}");
+        // Only a provider holds a key the Models page can fix.
+        assert_eq!(
+            said(
+                refused(CloudReason::KeyRefused, None),
+                &EnhancingWith::Server
+            ),
+            None
+        );
+        // Passing trouble, and a failure no reason was sorted for, say only
+        // what they said before.
+        assert_eq!(
+            said(refused(CloudReason::RateLimited, None), &mistral),
+            None
+        );
+        assert_eq!(said(Some(EnhancementOutcome::Failed(None)), &mistral), None);
+        // Not pasted, or closing: nothing on the overlay.
+        assert_eq!(
+            enhancement_missed(
+                refused(CloudReason::KeyRefused, None),
+                Some(&mistral),
+                false,
+                false,
+                false
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn the_models_page_hears_of_a_refusal_from_the_outcome_whether_or_not_it_was_pasted() {
+        use macalla_core::CloudReason;
+        use macalla_session::{EnhancementOutcome, EnhancementRefusal, EnhancingWith};
+        let refused = |reason, provider| {
+            EnhancementOutcome::Failed(Some(EnhancementRefusal { reason, provider }))
+        };
+        let mistral = EnhancingWith::Provider("mistral".into());
+        assert_eq!(
+            enhancement_refused_card(Some(refused(CloudReason::KeyRefused, None)), Some(&mistral)),
+            crate::cloud_words::enhancement_request_refused("Mistral", CloudReason::KeyRefused)
+        );
+        let pooled = enhancement_refused_card(
+            Some(refused(CloudReason::AccountRefused, Some("anthropic"))),
+            Some(&mistral),
+        )
+        .expect("said");
+        assert!(pooled.starts_with("Anthropic refused an"), "{pooled}");
+        for (outcome, with) in [
+            (
+                Some(refused(CloudReason::KeyRefused, None)),
+                Some(&EnhancingWith::Server),
+            ),
+            (
+                Some(refused(CloudReason::RateLimited, None)),
+                Some(&mistral),
+            ),
+            (Some(EnhancementOutcome::Failed(None)), Some(&mistral)),
+            (Some(EnhancementOutcome::Applied), Some(&mistral)),
+            (Some(refused(CloudReason::KeyRefused, None)), None),
+            (None, Some(&mistral)),
+        ] {
+            assert_eq!(
+                enhancement_refused_card(outcome, with),
+                None,
+                "{outcome:?} {with:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_refusal_is_kept_on_the_models_page_until_enhancement_answers_again() {
+        use macalla_session::EnhancementOutcome;
+        let notice = "A refusal the card shows.";
+        assert_eq!(
+            refusal_status(Some(notice), Some(EnhancementOutcome::Failed(None)), false),
+            RefusalStatus::Show(notice.to_string())
+        );
+        assert_eq!(
+            refusal_status(None, Some(EnhancementOutcome::Applied), true),
+            RefusalStatus::Clear
+        );
+        for outcome in [
+            Some(EnhancementOutcome::OutOfTime),
+            Some(EnhancementOutcome::Failed(None)),
+            Some(EnhancementOutcome::Skipped),
+            None,
+        ] {
+            assert_eq!(
+                refusal_status(None, outcome, true),
+                RefusalStatus::Keep,
+                "{outcome:?}"
+            );
+        }
+        assert_eq!(
+            refusal_status(None, Some(EnhancementOutcome::Applied), false),
+            RefusalStatus::Keep,
+            "nothing to put back"
+        );
+    }
+
+    #[test]
+    fn a_refusal_shown_on_the_models_page_is_the_enhancement_cards_sentence() {
+        let shown = with_enhancement_refused(OpenedStatus::default(), "Refused.".into());
+        assert_eq!(shown.enhancement_reason.as_deref(), Some("Refused."));
+        assert!(shown.enhancement_refused);
+    }
+
+    #[test]
+    fn the_microphone_is_in_use_exactly_while_a_dictation_or_a_meeting_holds_it() {
+        let microphone = MicrophoneOwner::default();
+        assert!(!microphone.in_use());
+        let dictation = microphone.for_dictation().expect("a free microphone");
+        assert!(microphone.clone().in_use(), "seen through every clone");
+        drop(dictation);
+        assert!(!microphone.in_use());
+        let meeting = microphone.for_meeting().expect("a free microphone");
+        assert!(microphone.in_use());
+        drop(meeting);
+        assert!(!microphone.in_use());
     }
 
     #[test]

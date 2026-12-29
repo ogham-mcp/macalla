@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT
-//! A meeting from a file: a recording heard on this machine, or a transcript
-//! file someone received, as turns for the Files page.
+//! A meeting heard or read as turns for the Files page: a recording from a
+//! file heard on this machine, a transcript file someone received, or a
+//! live meeting's sound kept in pieces and heard again
+//! ([`transcribe_streams`]: the pass after its Finish, and a meeting a crash
+//! left).
 //!
 //! A meeting and dictation share one loaded engine. The session lends
 //! [`MeetingTools`] ([`crate::Session::meeting_tools`]), and the meeting runs
@@ -15,11 +18,13 @@
 //! - **Stop** is asked before each push to a stream, or before each piece for
 //!   a batch engine. A stopped meeting keeps nothing.
 
+use crate::live_meeting::SeparationDropped;
 use crate::summary::PART_BUDGET_CHARS;
 use crate::{cleanup, decode_file, summary, Error, Result};
 use macalla_core::audio::{AudioSegment, SAMPLE_RATE};
 use macalla_core::meeting_parts::{self, Labels};
 use macalla_core::pipeline::{Pipeline, SegmentState};
+use macalla_core::speakers::{self, Separation, SpeakerSeparator};
 use macalla_core::stt::{self, SttContext, SttEngine, Transcript, STREAM_CHUNK};
 use macalla_core::vad::{SpeechDetector, Vad, VadConfig};
 use macalla_core::vtt::Turn;
@@ -44,6 +49,14 @@ pub struct MeetingTools {
     /// [`crate::Session::meeting_tools`] from the registry with the session's
     /// engine id and language; a test puts in its own.
     pub(crate) open_another: OpenEngine,
+    /// Tells voices apart in the call's audio and in a recording, put in by
+    /// the caller ([`MeetingTools::with_separator`]) for both paths and
+    /// unchecked. `None` leaves it to `separators`.
+    pub(crate) separator: Option<Arc<dyn SpeakerSeparator>>,
+    /// The session's own separator, loaded and speed-checked the first time a
+    /// meeting asks, and shared by everything the session lends. With none
+    /// installed, a meeting is heard exactly as before separation existed.
+    pub(crate) separators: Arc<crate::separation::Separators>,
 }
 
 /// Which engine instance a [`MeetingTools`] lent, from [`MeetingTools::pin`].
@@ -82,6 +95,52 @@ pub(crate) type OpenEngine =
     Arc<dyn Fn() -> macalla_core::Result<Box<dyn SttEngine>> + Send + Sync>;
 
 impl MeetingTools {
+    /// These tools with `separator`, so a live meeting's Others and a
+    /// recording heard from a file get voice numbers
+    /// ([`MeetingTranscript::voices`]).
+    #[must_use]
+    pub fn with_separator(mut self, separator: Arc<dyn SpeakerSeparator>) -> Self {
+        self.separator = Some(separator);
+        self
+    }
+
+    /// The separator a recording heard from a file gets: one put in by hand,
+    /// else the session's, however fast it ran its check and even when the
+    /// check failed, because nothing waits on an offline pass in real time.
+    /// Loads it on first ask, and again for each file after a failed check,
+    /// which keeps no separator resident, unless another session has it
+    /// cached.
+    ///
+    /// The pass after a live meeting's Finish ([`transcribe_streams`]) takes
+    /// this separator too, so after a failed check each pass loads the weights
+    /// again, as each file does. If separation then fails, the meeting shows
+    /// the usual note that it could not tell the voices apart.
+    pub fn file_separator(&self) -> Option<crate::separation::FileSeparator> {
+        self.separator
+            .clone()
+            .map(crate::separation::FileSeparator::unheld)
+            .or_else(|| self.separators.for_file())
+    }
+
+    /// The separator a live meeting's Others get: one put in by hand, else
+    /// the session's only when its check said it keeps up on this computer
+    /// ([`crate::separation::LIVE_SEPARATION_MAX_RTF`]). Otherwise why the
+    /// check turned it down, or `None` when there is none to turn down.
+    /// Loads it on first ask.
+    pub fn live_separator(
+        &self,
+    ) -> std::result::Result<
+        crate::separation::LiveSeparator,
+        Option<crate::separation::LiveLabelsOff>,
+    > {
+        match &self.separator {
+            Some(separator) => Ok(crate::separation::LiveSeparator::unheld(Arc::clone(
+                separator,
+            ))),
+            None => self.separators.for_live(),
+        }
+    }
+
     /// A note of which engine instance this lends, that does not keep it
     /// loaded: a batch of files takes one as it starts, lets the engine go
     /// between files, and checks each later loan against it
@@ -182,6 +241,29 @@ pub struct MeetingTranscript {
     /// How long the recording was. `None` for a transcript file, which has
     /// no audio.
     pub audio_ms: Option<u64>,
+    /// Which voice said each turn, parallel to `turns`: `Some(n)` is speaker
+    /// number `n` (1, 2, ... in the order first heard, see
+    /// [`macalla_core::speakers::assign`]), `None` is not told apart. Empty
+    /// when no separator ran for this meeting or it could not; then nothing
+    /// differs from a meeting heard before separation existed. In a live
+    /// meeting only Others' turns can have a voice. A number is data: the
+    /// apps put it into words. Not kept with a stored meeting yet.
+    pub voices: Vec<Option<u8>>,
+}
+
+/// A meeting heard from audio ([`transcribe_samples`], [`hear_file`],
+/// [`transcribe_streams`]), and what became of telling its voices apart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeardMeeting {
+    pub meeting: MeetingTranscript,
+    /// Why a separator that was to tell the voices apart did not: `meeting.voices`
+    /// is empty, and was not heard rather than none told apart.
+    /// [`SeparationDropped::FailedBeforeAnyVoice`] when the separator of a
+    /// recording heard again could not open (a missing or broken model:
+    /// trying again will not help), [`SeparationDropped::Failed`] when it
+    /// failed on the way, or, for a file, at all. `None` when the separator
+    /// told them apart, and when no separator ran.
+    pub separation_dropped: Option<SeparationDropped>,
 }
 
 /// How many parts of a meeting the cleanup provider has answered.
@@ -236,8 +318,17 @@ fn tidy_in(
         stop,
     )
     .ok_or(Error::Stopped)?;
+    // The turns are the same turns, so the voices still line up; if they ever
+    // do not, no voice is better than a wrong one.
+    debug_assert!(meeting.voices.is_empty() || meeting.voices.len() == tidied.turns.len());
+    let voices = if meeting.voices.len() == tidied.turns.len() {
+        meeting.voices.clone()
+    } else {
+        Vec::new()
+    };
     Ok(TidiedMeeting {
         meeting: MeetingTranscript {
+            voices,
             turns: tidied.turns,
             ..meeting.clone()
         },
@@ -261,9 +352,11 @@ pub enum MeetingFile {
 ///
 /// The content decides first: a file that starts with WebVTT's header, after
 /// an optional byte order mark, is a transcript whatever it is named. Then the
-/// name: a `.vtt` without the header is refused rather than read as plain text,
-/// which would lose its speakers and times without saying so; an `.srt` is not
-/// read yet; a `.txt` is plain text. Anything else is a recording.
+/// name: a `.vtt` without the header is refused rather than read as plain
+/// text, which would lose its speakers and times without saying so; an `.srt`
+/// is read as SubRip, and refused when it holds no cue; a `.txt` is plain
+/// text, whatever its shape (a person who knows it is an export from another
+/// tool says so through [`summary::read_transcript_as`]). Anything else is a recording.
 pub fn open_file(path: &Path) -> Result<MeetingFile> {
     if starts_with_webvtt(path)? {
         return read_transcript(path);
@@ -276,10 +369,7 @@ pub fn open_file(path: &Path) -> Result<MeetingFile> {
         Some("vtt") => Err(Error::NotWebVtt {
             path: path.to_path_buf(),
         }),
-        Some("srt") => Err(Error::SrtNotSupported {
-            path: path.to_path_buf(),
-        }),
-        Some("txt") => read_transcript(path),
+        Some("srt" | "txt") => read_transcript(path),
         _ => Ok(MeetingFile::Recording),
     }
 }
@@ -313,6 +403,7 @@ fn starts_with_webvtt(path: &Path) -> Result<bool> {
 fn read_transcript(path: &Path) -> Result<MeetingFile> {
     let file = summary::read_transcript(path)?;
     Ok(MeetingFile::Transcript(MeetingTranscript {
+        voices: Vec::new(),
         turns: file.turns,
         named_speakers: file.named_speakers,
         audio_ms: None,
@@ -326,7 +417,7 @@ pub fn hear_file(
     path: &Path,
     on_progress: &mut dyn FnMut(MeetingProgress),
     stop: &AtomicBool,
-) -> Result<MeetingTranscript> {
+) -> Result<HeardMeeting> {
     if stop.load(Ordering::Relaxed) {
         return Err(Error::Stopped);
     }
@@ -351,7 +442,7 @@ pub fn transcribe_samples(
     samples: Vec<f32>,
     on_progress: &mut dyn FnMut(MeetingProgress),
     stop: &AtomicBool,
-) -> Result<MeetingTranscript> {
+) -> Result<HeardMeeting> {
     let audio = AudioSegment::new(samples, 0);
     let of_ms = audio.duration_ms();
     let transcripts = if tools.engine.caps().owns_segmentation {
@@ -374,11 +465,270 @@ pub fn transcribe_samples(
     if turns.is_empty() {
         return Err(Error::NothingHeard);
     }
-    Ok(MeetingTranscript {
-        turns,
-        named_speakers: false,
-        audio_ms: Some(of_ms),
+    // One offline pass over the whole recording, then every turn is placed.
+    // A failure costs the voices and nothing else: the words are the meeting,
+    // and the result says the voices were not heard.
+    let (voices, separation_dropped) = match tools.file_separator() {
+        Some(separator) => match separate_stoppable(separator, audio.samples, stop)? {
+            Some(separation) => (voices_for(&turns, None, &separation), None),
+            None => (Vec::new(), Some(SeparationDropped::Failed)),
+        },
+        None => (Vec::new(), None),
+    };
+    Ok(HeardMeeting {
+        meeting: MeetingTranscript {
+            voices,
+            turns,
+            named_speakers: false,
+            audio_ms: Some(of_ms),
+        },
+        separation_dropped,
     })
+}
+
+/// The meeting kept in pieces in `recording` ([`crate::recording`]), heard
+/// again: the pass after a live meeting's Finish, and a meeting a crash
+/// left. The file path's rules, a piece at a time, so a three-hour meeting
+/// (about 690 MB of audio) is never in memory at once:
+///
+/// - Each stream is heard on its own, the way a live meeting hears it
+///   ([`crate::live_meeting`]'s rule, by
+///   [`macalla_core::stt::EngineCaps::owns_segmentation`]), and the two are
+///   put together by their times ([`assemble`]). Turns carry
+///   [`crate::live_meeting::YOU`] and [`crate::live_meeting::OTHERS`] when
+///   the meeting had both streams, and no speaker when it had the
+///   microphone alone.
+/// - Always on `tools`' engine: the on-device engine the session lends, so
+///   no sound leaves the machine, whatever cloud engine the session has.
+/// - Voices in Others are told apart by the file separator, however fast
+///   ([`MeetingTools::file_separator`]), fed each piece as it is heard; one
+///   that fails, or cannot open, costs the voices and nothing else, and is
+///   [`HeardMeeting::separation_dropped`].
+/// - `audio_ms` is the longer stream. Progress is audio time over both
+///   streams, heard one after the other.
+///
+/// A stop is asked after each second of audio and is [`Error::Stopped`],
+/// keeping nothing. Errors: [`Error::NothingHeard`] when no words were
+/// heard, and an engine's own failure.
+pub fn transcribe_streams(
+    tools: &MeetingTools,
+    recording: &crate::recording::Unfinished,
+    on_progress: &mut dyn FnMut(MeetingProgress),
+    stop: &AtomicBool,
+) -> Result<HeardMeeting> {
+    use crate::recording::Stream;
+    let named_speakers = recording.streams().contains(&Stream::Others);
+    let of_ms = recording.stream_ms(Stream::You)
+        + if named_speakers {
+            recording.stream_ms(Stream::Others)
+        } else {
+            0
+        };
+    // Opened only for a meeting with an Others side, held (with its model
+    // file) until the pass ends. One that cannot open, or fails on the way,
+    // is said in the result.
+    let mut separation_dropped = None;
+    let mut separating = named_speakers
+        .then(|| tools.file_separator())
+        .flatten()
+        .and_then(|separator| match separator.separator().stream() {
+            Ok(stream) => Some((separator, stream)),
+            Err(error) => {
+                tracing::info!(%error, "speakers will not be told apart in this pass");
+                separation_dropped = Some(SeparationDropped::FailedBeforeAnyVoice);
+                None
+            }
+        });
+    let mut report = |done_ms: u64| {
+        on_progress(MeetingProgress {
+            done_ms: done_ms.min(of_ms),
+            of_ms,
+        });
+    };
+    let you = hear_stream(tools, recording, Stream::You, None, (0, &mut report), stop)?;
+    let others = if named_speakers {
+        let heard = hear_stream(
+            tools,
+            recording,
+            Stream::Others,
+            separating.as_mut().map(|(_, stream)| stream),
+            (you.heard_ms, &mut report),
+            stop,
+        )?;
+        if heard.separator_failed {
+            separating = None;
+            separation_dropped = Some(SeparationDropped::Failed);
+        }
+        Some(heard)
+    } else {
+        None
+    };
+    let heard_ms = you.heard_ms.max(others.as_ref().map_or(0, |o| o.heard_ms));
+    let turns = assemble(
+        &tools.pipeline,
+        &you.finals,
+        others.as_ref().map(|o| &o.finals[..]),
+    );
+    if turns.is_empty() {
+        return Err(Error::NothingHeard);
+    }
+    let voices = match separating.map(|(_held, stream)| stream.finish()) {
+        Some(Ok(separation)) => voices_for(&turns, Some(crate::live_meeting::OTHERS), &separation),
+        Some(Err(error)) => {
+            tracing::info!(%error, "the speaker separator failed; no voices in this pass");
+            separation_dropped = Some(SeparationDropped::Failed);
+            Vec::new()
+        }
+        None => Vec::new(),
+    };
+    Ok(HeardMeeting {
+        meeting: MeetingTranscript {
+            voices,
+            turns,
+            named_speakers,
+            audio_ms: Some(heard_ms),
+        },
+        separation_dropped,
+    })
+}
+
+/// What one stream of a kept recording gave: its committed transcripts and
+/// how much of it was heard.
+struct StreamHeard {
+    finals: Vec<Transcript>,
+    heard_ms: u64,
+    /// The separator it was fed failed, and was fed no more.
+    separator_failed: bool,
+}
+
+/// One stream of `recording`, heard a piece at a time on a stream of its
+/// own, each piece also fed to `separator` when there is one, until it
+/// fails. Progress is `done_before` plus what this stream has heard, after
+/// each piece.
+fn hear_stream(
+    tools: &MeetingTools,
+    recording: &crate::recording::Unfinished,
+    which: crate::recording::Stream,
+    mut separator: Option<&mut Box<dyn speakers::SeparatorStream>>,
+    (done_before, report): (u64, &mut dyn FnMut(u64)),
+    stop: &AtomicBool,
+) -> Result<StreamHeard> {
+    let stopped = || stop.load(Ordering::Relaxed);
+    if stopped() {
+        return Err(Error::Stopped);
+    }
+    let mut stream = crate::live_meeting::open(tools.engine.as_ref(), tools)?;
+    let mut finals = Vec::new();
+    let mut samples_heard = 0u64;
+    let mut separator_failed = false;
+    for piece in recording.read(which) {
+        // A second at a time, so a stop (a live meeting wanting the engine,
+        // or a quit) is heard within a second of audio, not a piece's thirty.
+        for second in piece.chunks(SAMPLE_RATE as usize) {
+            let pushed = second
+                .chunks(STREAM_CHUNK)
+                .try_for_each(|chunk| stream.push(chunk));
+            let polled = stream
+                .poll()
+                .map(|heard| finals.extend(heard.into_iter().filter(|t| t.is_final)));
+            pushed.and(polled)?;
+            samples_heard += second.len() as u64;
+            if stopped() {
+                return Err(Error::Stopped);
+            }
+        }
+        if let Some(separating) = separator.as_mut().filter(|_| !separator_failed) {
+            if let Err(error) = separating.feed(&piece) {
+                tracing::info!(%error, "the speaker separator failed; no voices in this pass");
+                separator_failed = true;
+            }
+        }
+        let heard_ms = samples_heard * 1_000 / u64::from(SAMPLE_RATE);
+        report(done_before + heard_ms);
+    }
+    finals.extend(stream.finish()?.into_iter().filter(|t| t.is_final));
+    Ok(StreamHeard {
+        finals,
+        heard_ms: samples_heard * 1_000 / u64::from(SAMPLE_RATE),
+        separator_failed,
+    })
+}
+
+/// The two streams' committed transcripts as one meeting's turns, in
+/// meeting order. `others` is `None` in a microphone-only meeting, whose
+/// turns name no speaker. A live meeting's turns, and a kept recording's
+/// heard again ([`transcribe_streams`]), come out of this one place.
+pub(crate) fn assemble(
+    pipeline: &Pipeline,
+    you: &[Transcript],
+    others: Option<&[Transcript]>,
+) -> Vec<Turn> {
+    use crate::live_meeting::{OTHERS, YOU};
+    let mut all = turns(pipeline, you, others.is_some().then_some(YOU));
+    if let Some(others) = others {
+        all.extend(turns(pipeline, others, Some(OTHERS)));
+    }
+    // Stable, so at the same moment You comes before Others every time.
+    all.sort_by_key(|turn| (turn.start_ms, turn.end_ms));
+    all
+}
+
+/// One offline separation of `samples`, on a thread of its own so that a stop
+/// is heard while a model works: it is asked every [`POLL`], and a stop gives
+/// [`Error::Stopped`] at once. The thread is left to finish alone, and its
+/// answer is let go. `None` when the separator failed, which is logged.
+fn separate_stoppable(
+    separator: crate::separation::FileSeparator,
+    samples: Vec<f32>,
+    stop: &AtomicBool,
+) -> Result<Option<Separation>> {
+    let (done, answer) = std::sync::mpsc::channel();
+    // The thread owns the separator and its hold on the model file, so the
+    // file stays in use until the pass really ends, even when a stop lets go
+    // of it sooner.
+    std::thread::spawn(move || {
+        // The receiver is gone when the pass was stopped.
+        let _ = done.send(separator.separator().separate(&samples));
+    });
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return Err(Error::Stopped);
+        }
+        match answer.recv_timeout(crate::POLL) {
+            Ok(Ok(separation)) => return Ok(Some(separation)),
+            Ok(Err(error)) => {
+                tracing::info!(%error, "speakers could not be told apart in this recording");
+                return Ok(None);
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                tracing::info!("the speaker separator failed; no voices in this recording");
+                return Ok(None);
+            }
+        }
+    }
+}
+
+/// The voice number of each of `turns`, parallel to it: the one
+/// [`speakers::assign`] gives its time span. Only turns whose speaker is
+/// `only` are placed (`None` places them all); the rest stay `None`.
+pub(crate) fn voices_for(
+    turns: &[Turn],
+    only: Option<&str>,
+    separation: &Separation,
+) -> Vec<Option<u8>> {
+    let placed: Vec<usize> = (0..turns.len())
+        .filter(|&i| only.is_none_or(|name| turns[i].speaker.as_deref() == Some(name)))
+        .collect();
+    let spans: Vec<(u64, u64)> = placed
+        .iter()
+        .map(|&i| (turns[i].start_ms, turns[i].end_ms))
+        .collect();
+    let mut voices = vec![None; turns.len()];
+    for (i, voice) in placed.into_iter().zip(speakers::assign(&spans, separation)) {
+        voices[i] = voice;
+    }
+    voices
 }
 
 /// An engine that segments for itself hears the recording as one stream,
@@ -872,7 +1222,9 @@ mod tests {
             .meeting_tools()
             .unwrap();
 
-        let meeting = transcribe_samples(&tools, bursts(1), &mut |_| {}, &quiet()).unwrap();
+        let meeting = transcribe_samples(&tools, bursts(1), &mut |_| {}, &quiet())
+            .unwrap()
+            .meeting;
 
         assert_eq!(meeting.turns.len(), 1);
         // The dictionary writes "cube control" as "kubectl". Tier 0 removes the
@@ -892,8 +1244,12 @@ mod tests {
         session.replace_dictionary(Dictionary::from_json("{}").unwrap(), "none");
         let lent_after = session.meeting_tools().unwrap();
 
-        let before = transcribe_samples(&lent_before, bursts(1), &mut |_| {}, &quiet()).unwrap();
-        let after = transcribe_samples(&lent_after, bursts(1), &mut |_| {}, &quiet()).unwrap();
+        let before = transcribe_samples(&lent_before, bursts(1), &mut |_| {}, &quiet())
+            .unwrap()
+            .meeting;
+        let after = transcribe_samples(&lent_after, bursts(1), &mut |_| {}, &quiet())
+            .unwrap()
+            .meeting;
 
         assert!(
             before.turns[0].text.contains("kubectl"),
@@ -911,7 +1267,9 @@ mod tests {
     fn finals_that_arrive_while_hearing_are_kept_in_order_and_previews_are_not() {
         let tools = tools(Talking);
 
-        let meeting = transcribe_samples(&tools, bursts(1), &mut |_| {}, &quiet()).unwrap();
+        let meeting = transcribe_samples(&tools, bursts(1), &mut |_| {}, &quiet())
+            .unwrap()
+            .meeting;
 
         let texts: Vec<&str> = meeting
             .turns
@@ -1071,6 +1429,7 @@ mod tests {
     #[test]
     fn words_moved_across_a_line_break_stay_with_the_speaker_who_said_them() {
         let meeting = MeetingTranscript {
+            voices: Vec::new(),
             turns: vec![
                 spoken(Some("Ann"), 0, "we ship on friday"),
                 spoken(Some("Bob"), 2_000, "then we test it"),
@@ -1128,6 +1487,7 @@ mod tests {
         ));
         let tools = session.meeting_tools().unwrap().into_tidy().unwrap();
         let meeting = MeetingTranscript {
+            voices: Vec::new(),
             turns: vec![
                 spoken(None, 0, "run cube control"),
                 spoken(None, 2_000, "then check the pods"),
@@ -1162,6 +1522,7 @@ mod tests {
             "Your server",
         );
         let meeting = MeetingTranscript {
+            voices: Vec::new(),
             turns: (0..6)
                 .map(|at| spoken(None, at * 2_000, &format!("turn number {at}")))
                 .collect(),
@@ -1207,6 +1568,7 @@ mod tests {
     /// a part of its own.
     fn three_turns() -> MeetingTranscript {
         MeetingTranscript {
+            voices: Vec::new(),
             turns: vec![
                 spoken(Some("Ann"), 0, "one two."),
                 spoken(Some("Bob"), 2_000, "three four."),
@@ -1262,6 +1624,7 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let tools = tidying(shouting(&calls), CleanupReach::Local, "Apple Intelligence");
         let meeting = MeetingTranscript {
+            voices: Vec::new(),
             turns: vec![spoken(
                 Some("Ann"),
                 0,
@@ -1303,6 +1666,18 @@ mod tests {
     }
 
     #[test]
+    fn tidying_keeps_each_turns_voice() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let tools = tidying(shouting(&calls), CleanupReach::Remote, "Your server");
+        let mut meeting = three_turns();
+        meeting.voices = vec![Some(2), None, Some(1)];
+
+        let tidied = tidy_in(&tools, &meeting, 12, &mut |_| {}, &quiet()).unwrap();
+
+        assert_eq!(tidied.meeting.voices, [Some(2), None, Some(1)]);
+    }
+
+    #[test]
     fn a_reply_that_cannot_be_matched_to_its_lines_keeps_the_part_as_heard() {
         let calls = Arc::new(AtomicUsize::new(0));
         let provider = Shouting {
@@ -1323,6 +1698,7 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let tools = tidying(shouting(&calls), CleanupReach::Remote, "Your server");
         let empty = MeetingTranscript {
+            voices: Vec::new(),
             turns: Vec::new(),
             named_speakers: false,
             audio_ms: None,
@@ -1431,6 +1807,7 @@ mod tests {
         // "three four.": the second space would be lost if the turn were
         // rebuilt from its lines.
         let meeting = MeetingTranscript {
+            voices: Vec::new(),
             turns: vec![spoken(Some("Ann"), 0, "three  four.")],
             named_speakers: true,
             audio_ms: None,
@@ -1506,7 +1883,9 @@ mod tests {
         let of_ms = samples.len() as u64 * 1_000 / SAMPLE_RATE as u64;
         let mut seen = Vec::new();
 
-        let meeting = transcribe_samples(&tools, samples, &mut |p| seen.push(p), &quiet()).unwrap();
+        let meeting = transcribe_samples(&tools, samples, &mut |p| seen.push(p), &quiet())
+            .unwrap()
+            .meeting;
 
         assert_eq!(calls.load(Ordering::SeqCst), 3);
         assert_eq!(meeting.turns.len(), 3);
@@ -1516,6 +1895,7 @@ mod tests {
             .contains("piece number 1"));
         assert!(meeting.turns.iter().all(|t| t.speaker.is_none()));
         assert!(!meeting.named_speakers);
+        assert!(meeting.voices.is_empty(), "no separator, no voices");
         assert_eq!(meeting.audio_ms, Some(of_ms));
         assert!(seen.len() >= 3, "{seen:?}");
         assert!(seen.iter().all(|p| p.of_ms == of_ms && p.done_ms <= of_ms));
@@ -1524,6 +1904,198 @@ mod tests {
             "{seen:?}"
         );
         assert_eq!(seen.last().unwrap().done_ms, of_ms);
+    }
+
+    fn two_voices_after_4_5_s(_fed_ms: u64, _finished: bool) -> Separation {
+        use macalla_core::speakers::SpeakerTurn;
+        Separation {
+            turns: vec![
+                SpeakerTurn {
+                    slot: 7,
+                    start_ms: 0,
+                    end_ms: 4_500,
+                },
+                SpeakerTurn {
+                    slot: 2,
+                    start_ms: 4_500,
+                    end_ms: 14_000,
+                },
+            ],
+            processed_ms: 14_000,
+        }
+    }
+
+    /// A batch engine that times each piece as the piece was.
+    struct Timed;
+
+    impl SttEngine for Timed {
+        fn id(&self) -> &'static str {
+            "timed"
+        }
+        fn caps(&self) -> EngineCaps {
+            EngineCaps::batch()
+        }
+        fn stream(&self, _ctx: &SttContext) -> macalla_core::Result<Box<dyn SttStream>> {
+            Err(macalla_core::Error::Unsupported {
+                engine: "timed",
+                what: "a stream",
+            })
+        }
+        fn transcribe(
+            &self,
+            audio: &AudioSegment,
+            _ctx: &SttContext,
+        ) -> macalla_core::Result<Transcript> {
+            Ok(Transcript {
+                text: "we ship on friday".into(),
+                is_final: true,
+                start_ms: audio.start_ms,
+                end_ms: audio.start_ms + audio.duration_ms(),
+            })
+        }
+    }
+
+    #[test]
+    fn a_recording_with_a_separator_gets_a_voice_per_turn_from_one_pass() {
+        let fake = crate::separation_fake::FakeSeparator::new(two_voices_after_4_5_s);
+        let separates = Arc::clone(&fake.separates);
+        let tools = tools(Timed).with_separator(Arc::new(fake));
+
+        let heard = transcribe_samples(&tools, bursts(3), &mut |_| {}, &quiet()).unwrap();
+        assert_eq!(heard.separation_dropped, None, "it told them apart");
+        let meeting = heard.meeting;
+
+        assert_eq!(separates.load(Ordering::SeqCst), 1, "one offline pass");
+        // Three pieces, at about 1 s, 5 s and 9 s.
+        assert_eq!(
+            meeting.voices,
+            [Some(1), Some(2), Some(2)],
+            "{:?}",
+            meeting.turns
+        );
+        assert_eq!(meeting.voices.len(), meeting.turns.len());
+        // The turns are as they were: voices are beside them, not in them.
+        assert!(meeting.turns.iter().all(|t| t.speaker.is_none()));
+        assert!(!meeting.named_speakers);
+    }
+
+    #[test]
+    fn a_recording_is_separated_by_a_session_separator_too_slow_for_live_meetings() {
+        // A second a feed: far too slow for a call, and the check says so.
+        let fake = crate::separation_fake::FakeSeparator::new(two_voices_after_4_5_s)
+            .slow(std::time::Duration::from_millis(700));
+        let (separates, streams) = (Arc::clone(&fake.separates), Arc::clone(&fake.streams));
+        let fake: Arc<dyn SpeakerSeparator> = Arc::new(fake);
+        let mut tools = tools(Timed);
+        tools.separators = Arc::new(crate::separation::Separators::keyed_timed(
+            "file-too-slow-for-live",
+            move || Some(Arc::clone(&fake)),
+        ));
+        assert!(
+            matches!(
+                tools.live_separator(),
+                Err(Some(crate::separation::LiveLabelsOff::TooSlow { .. }))
+            ),
+            "kept from live meetings"
+        );
+
+        let meeting = transcribe_samples(&tools, bursts(3), &mut |_| {}, &quiet())
+            .unwrap()
+            .meeting;
+
+        assert_eq!(streams.load(Ordering::SeqCst), 1, "the check's stream only");
+        assert_eq!(separates.load(Ordering::SeqCst), 1, "one offline pass");
+        assert_eq!(meeting.voices, [Some(1), Some(2), Some(2)]);
+    }
+
+    #[test]
+    fn a_recording_s_pass_holds_the_session_separator_s_model_until_it_ends() {
+        let model = crate::separation::Separators::test_model("file-pass-meeting");
+        let during = Arc::new(AtomicBool::new(false));
+        let (seen, at) = (Arc::clone(&during), model.clone());
+        let fake = crate::separation_fake::FakeSeparator::new(move |ms, finished| {
+            // Longer than the 3 s speed check, whose load holds the model
+            // too: only the recording's own pass is looked at.
+            if finished && ms > 5_000 {
+                seen.store(crate::separation::in_use(&at), Ordering::SeqCst);
+            }
+            two_voices_after_4_5_s(ms, finished)
+        });
+        let fake: Arc<dyn SpeakerSeparator> = Arc::new(fake);
+        let mut tools = tools(Timed);
+        tools.separators = Arc::new(crate::separation::Separators::keyed(
+            "file-pass-meeting",
+            move || Some(Arc::clone(&fake)),
+        ));
+
+        let meeting = transcribe_samples(&tools, bursts(3), &mut |_| {}, &quiet())
+            .unwrap()
+            .meeting;
+
+        assert!(!meeting.voices.is_empty());
+        assert!(during.load(Ordering::SeqCst), "in use during the pass");
+        // The pass's thread lets go as it ends, just after it answers.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while crate::separation::in_use(&model) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!crate::separation::in_use(&model), "let go after");
+    }
+
+    #[test]
+    fn a_stop_during_the_separation_pass_ends_it_promptly() {
+        let fake = crate::separation_fake::FakeSeparator::new(two_voices_after_4_5_s)
+            .slow(std::time::Duration::from_secs(5));
+        let tools = tools(Timed).with_separator(Arc::new(fake));
+        let stop = Arc::new(AtomicBool::new(false));
+        let setter = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            setter.store(true, Ordering::Relaxed);
+        });
+
+        let began = std::time::Instant::now();
+        let result = transcribe_samples(&tools, bursts(2), &mut |_| {}, &stop);
+
+        assert!(matches!(result, Err(Error::Stopped)), "{result:?}");
+        assert!(
+            began.elapsed() < std::time::Duration::from_secs(2),
+            "{:?}",
+            began.elapsed()
+        );
+    }
+
+    #[test]
+    fn a_recording_whose_separation_fails_is_still_heard_without_voices() {
+        struct Broken;
+        impl SpeakerSeparator for Broken {
+            fn id(&self) -> &'static str {
+                "broken"
+            }
+            fn max_speakers(&self) -> u8 {
+                2
+            }
+            fn stream(&self) -> macalla_core::Result<Box<dyn speakers::SeparatorStream>> {
+                Err(macalla_core::Error::Unsupported {
+                    engine: "broken",
+                    what: "a stream",
+                })
+            }
+        }
+        let tools = tools(Pieces {
+            calls: Arc::new(AtomicUsize::new(0)),
+        })
+        .with_separator(Arc::new(Broken));
+
+        let heard = transcribe_samples(&tools, bursts(2), &mut |_| {}, &quiet()).unwrap();
+
+        assert_eq!(heard.meeting.turns.len(), 2);
+        assert!(heard.meeting.voices.is_empty());
+        assert_eq!(
+            heard.separation_dropped,
+            Some(SeparationDropped::Failed),
+            "said, not taken for a recording with no voices"
+        );
     }
 
     #[test]
@@ -1538,7 +2110,9 @@ mod tests {
         let of_ms = samples.len() as u64 * 1_000 / SAMPLE_RATE as u64;
         let mut seen = Vec::new();
 
-        let meeting = transcribe_samples(&tools, samples, &mut |p| seen.push(p), &quiet()).unwrap();
+        let meeting = transcribe_samples(&tools, samples, &mut |p| seen.push(p), &quiet())
+            .unwrap()
+            .meeting;
 
         assert_eq!(pushes.load(Ordering::SeqCst), chunks);
         // The preview is never a turn.
@@ -1722,18 +2296,73 @@ mod tests {
         assert_eq!(meeting.turns[0].text, "Hi.");
     }
 
+    const SRT: &str = include_str!("../../../fixtures/sample-meeting.srt");
+
     #[test]
-    fn an_srt_file_is_not_supported_yet() {
-        let path = written(
-            "srt",
-            "meeting.srt",
-            b"1\n00:00:01,000 --> 00:00:03,000\nWe ship on Friday.\n",
-        );
+    fn an_srt_file_is_a_transcript_with_its_speakers_and_times_not_a_recording() {
+        let path = written("srt", "meeting.srt", SRT.as_bytes());
+
+        let meeting = transcript(open_file(&path));
+
+        assert!(meeting.named_speakers);
+        assert_eq!(meeting.audio_ms, None);
+        assert_eq!(meeting.turns.len(), 7);
+        assert_eq!(meeting.turns[0].speaker.as_deref(), Some("Aoife Byrne"));
+        assert_eq!(meeting.turns[1].start_ms, 6_500);
+    }
+
+    const OTTER: &str = include_str!("../../../fixtures/sample-meeting-otter.txt");
+
+    #[test]
+    fn a_txt_in_otters_shape_opened_the_normal_way_is_plain_text_with_no_speakers() {
+        // An agenda has the same shape as an export; only the person can say
+        // which it is, so opening a file never reads speakers from a .txt.
+        let agenda = "Welcome  9:00\nDoors open and coffee.\n\nKeynote  9:30\nThe opening talk.\n";
+        for text in [agenda, OTTER] {
+            let meeting = transcript(open_file(&written("agenda", "notes.txt", text.as_bytes())));
+
+            assert!(!meeting.named_speakers);
+            assert_eq!(meeting.turns.len(), 1);
+            assert_eq!(meeting.turns[0].speaker, None);
+            assert_eq!(meeting.turns[0].start_ms, 0);
+        }
+    }
+
+    #[test]
+    fn a_txt_that_only_has_a_time_in_it_is_still_plain_text() {
+        let meeting = transcript(open_file(&written(
+            "txt-time",
+            "notes.txt",
+            b"Meet at 10:30\nin the lobby.\n",
+        )));
+
+        assert!(!meeting.named_speakers);
+        assert_eq!(meeting.turns.len(), 1);
+        assert_eq!(meeting.turns[0].start_ms, 0);
+    }
+
+    #[test]
+    fn an_upper_case_srt_extension_is_read_too() {
+        let path = written("srt-upper", "MEETING.SRT", SRT.as_bytes());
+
+        assert!(transcript(open_file(&path)).named_speakers);
+    }
+
+    #[test]
+    fn an_srt_file_with_no_cue_is_refused_not_read_as_plain_text() {
+        let path = written("srt-prose", "meeting.srt", b"We ship on Friday.\n");
 
         let result = open_file(&path);
 
+        assert!(matches!(result, Err(Error::NotSrt { .. })), "{result:?}");
+    }
+
+    #[test]
+    fn an_empty_srt_file_has_no_words() {
+        let result = open_file(&written("srt-empty", "meeting.srt", b" \n"));
+
         assert!(
-            matches!(result, Err(Error::SrtNotSupported { .. })),
+            matches!(result, Err(Error::EmptyTranscript { .. })),
             "{result:?}"
         );
     }
@@ -1772,7 +2401,9 @@ mod tests {
         write_wav(&path, &bursts(2));
 
         assert_eq!(open_file(&path).unwrap(), MeetingFile::Recording);
-        let meeting = hear_file(&tools, &path, &mut |_| {}, &quiet()).unwrap();
+        let meeting = hear_file(&tools, &path, &mut |_| {}, &quiet())
+            .unwrap()
+            .meeting;
 
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         assert_eq!(meeting.turns.len(), 2);
@@ -1790,7 +2421,9 @@ mod tests {
         // keeps the one it borrowed.
         drop(session);
 
-        let meeting = transcribe_samples(&tools, bursts(1), &mut |_| {}, &quiet()).unwrap();
+        let meeting = transcribe_samples(&tools, bursts(1), &mut |_| {}, &quiet())
+            .unwrap()
+            .meeting;
 
         assert_eq!(tools.engine_id(), "pieces");
         assert_eq!(meeting.turns.len(), 1);

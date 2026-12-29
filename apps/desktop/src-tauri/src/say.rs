@@ -127,11 +127,18 @@ pub fn core(error: &macalla_core::Error) -> String {
         // an empty reply, a reply not shaped as asked, a request that failed,
         // or nothing in a pool answering. Claiming any one of those would be
         // a fact the code cannot back up.
-        Error::Enhance { .. } => {
+        // A refusal sorted into a reason reads the same here: a dictation
+        // words its own notice for one (`dictation.rs`'s
+        // `enhancement_refused_notice`), and nothing else does yet.
+        Error::Enhance { .. } | Error::EnhanceRefused { .. } => {
             "Enhancement could not produce a result. Try again, or check the Enhancement choice \
              on the Models page."
                 .to_string()
         }
+        // Only a summary part's shaped reply is given a length limit, and
+        // only by Apple Intelligence's adapter, so the one place a person
+        // meets this is a part of a summary.
+        Error::ReplyCut { .. } => crate::meeting_words::PART_REPLY_CUT.to_string(),
         // `engine` and `what` are internal notes (an id, a capability name,
         // sometimes a design note) meant for the log, not a page.
         Error::Unsupported { .. } => {
@@ -145,6 +152,7 @@ pub fn core(error: &macalla_core::Error) -> String {
             "This was saved by a newer version of Macalla. Update Macalla to open it.".to_string()
         }
         Error::History(_) => "History could not be read or saved just now. Try again.".to_string(),
+        Error::Meetings(_) => crate::meeting_words::LIBRARY_UNAVAILABLE.to_string(),
         // core dictionary parsing and macalla-engines' model install/remove
         // both build this from raw OS text and a full path -- never fit to
         // show, whatever macalla-core's own doc comment on the variant
@@ -284,18 +292,18 @@ pub fn say(error: &macalla_session::Error) -> String {
         Error::Core(source) => core(source),
         Error::Platform(source) => platform(source),
         Error::DictionaryRead { path, .. } => format!(
-            "Could not read the dictionary at {}. Check it on the Dictionary card.",
+            "Could not read the dictionary at {}. Check it on the Dictionary page.",
             path.display()
         ),
         // Its `source` is always `macalla_core::Error::Audio("dictionary:
         // …")` (core's dictionary module), so nesting `core(source)` here
         // would only ever say the same one sentence anyway -- said directly.
         Error::DictionaryParse { path, .. } => format!(
-            "The dictionary at {} is not in a form Macalla can read. Check it on the Dictionary card.",
+            "The dictionary at {} is not in a form Macalla can read. Check it on the Dictionary page.",
             path.display()
         ),
         Error::DictionaryWrite { path, .. } => format!(
-            "Could not save the dictionary at {}. Check it on the Dictionary card.",
+            "Could not save the dictionary at {}. Check it on the Dictionary page.",
             path.display()
         ),
         Error::UnknownProvider(_) => {
@@ -327,7 +335,7 @@ pub fn say(error: &macalla_session::Error) -> String {
         Error::Stopped => "Stopped. Nothing was kept.".to_string(),
         // Only a live meeting has these, and their words are in its own
         // catalogue. A live meeting whose stream panicked, or whose call
-        // audio changed format, and that kept words is worded by
+        // audio changed format or output, and that kept words is worded by
         // `meeting_words::ended_early` and never comes here; these are the
         // same reasons with nothing heard. The second instance's failure is
         // not the no-engine sentence: the engine is loaded, and the likely
@@ -336,6 +344,9 @@ pub fn say(error: &macalla_session::Error) -> String {
         Error::StreamPanicked(_) => crate::meeting_words::WENT_WRONG_BEFORE_ANY_WORDS.to_string(),
         Error::CallAudioFormatChanged => {
             crate::meeting_words::CALL_CHANGED_BEFORE_ANY_WORDS.to_string()
+        }
+        Error::CallAudioDeviceChanged => {
+            crate::meeting_words::CALL_DEVICE_CHANGED_BEFORE_ANY_WORDS.to_string()
         }
         Error::CallAudioStart(_) => crate::meeting_words::CALL_WOULD_NOT_START.to_string(),
         Error::InvalidKey { provider, reason } => format!(
@@ -387,10 +398,13 @@ pub fn say(error: &macalla_session::Error) -> String {
             "The file at {} does not look like a WebVTT file.",
             path.display()
         ),
-        Error::SrtNotSupported { path } => format!(
-            "The file at {} is an SRT file, and Macalla does not read those yet.",
+        Error::NotSrt { path } => format!(
+            "The file at {} does not look like an SRT file.",
             path.display()
         ),
+        Error::NotOtterTxt { path } => {
+            crate::meetings_words::not_otter_txt(&path.display().to_string())
+        }
         Error::MeetingFileRead { path, .. } => {
             format!("Could not read the file at {}.", path.display())
         }
@@ -408,10 +422,12 @@ fn core_level(error: &macalla_core::Error) -> Level {
         Error::Audio(_) => Level::WARN,
         Error::Stt { .. } => Level::WARN,
         Error::Cloud { .. } => Level::WARN,
-        Error::Enhance { .. } => Level::WARN,
+        Error::Enhance { .. } | Error::EnhanceRefused { .. } => Level::WARN,
+        Error::ReplyCut { .. } => Level::WARN,
         Error::Unsupported { .. } => Level::WARN,
         Error::SchemaVersion { .. } => Level::WARN,
         Error::History(_) => Level::WARN,
+        Error::Meetings(_) => Level::WARN,
         Error::Model(_) => Level::WARN,
     }
 }
@@ -484,13 +500,15 @@ fn session_level(error: &macalla_session::Error) -> Level {
         // not a failure.
         Error::EmptyTranscript { .. } => Level::DEBUG,
         Error::NotWebVtt { .. } => Level::DEBUG,
-        Error::SrtNotSupported { .. } => Level::DEBUG,
+        Error::NotSrt { .. } => Level::DEBUG,
+        Error::NotOtterTxt { .. } => Level::DEBUG,
         Error::MeetingFileRead { .. } => Level::WARN,
         Error::NothingHeard => Level::DEBUG,
         Error::SecondEngine(_) => Level::WARN,
         // A bug, not an outcome.
         Error::StreamPanicked(_) => Level::WARN,
         Error::CallAudioFormatChanged => Level::WARN,
+        Error::CallAudioDeviceChanged => Level::WARN,
         Error::CallAudioStart(_) => Level::WARN,
     }
 }
@@ -517,6 +535,33 @@ pub fn report_platform(error: &macalla_platform::Error) -> String {
 pub fn report(error: &macalla_session::Error) -> String {
     log(session_level(error), "session error", error);
     say(error)
+}
+
+/// [`report`] for an error from writing a summary: the same sentence, except
+/// where it would name the Enhancement choice and a notes model is what wrote
+/// (or failed to write) the summary.
+pub fn report_summary(
+    kind: crate::files::SummaryChoiceKind,
+    error: &macalla_session::Error,
+) -> String {
+    use crate::files::SummaryChoiceKind::NotesModel;
+    use macalla_session::Error;
+    match (kind, error) {
+        (
+            NotesModel,
+            Error::Core(
+                macalla_core::Error::Enhance { .. } | macalla_core::Error::EnhanceRefused { .. },
+            ),
+        ) => {
+            log(session_level(error), "session error", error);
+            crate::meetings_words::SUMMARY_NOTES_MODEL_NO_RESULT.to_string()
+        }
+        (NotesModel, Error::SummaryProviderUnavailable(_)) => {
+            log(session_level(error), "session error", error);
+            crate::meetings_words::SUMMARY_NOTES_MODEL_UNAVAILABLE.to_string()
+        }
+        _ => report(error),
+    }
 }
 
 #[cfg(test)]
@@ -591,9 +636,29 @@ mod tests {
                 engine: "openai",
                 message: "401 Unauthorized".to_string(),
             },
+            // A real producer (macalla-engines::cloud, through
+            // cloud_failure): a sorted reason beside the log text.
+            Error::Cloud {
+                engine: "mistral",
+                reason: macalla_core::CloudReason::KeyRefused,
+                message: "http status 401".to_string(),
+            },
             Error::Enhance {
                 backend: "summary",
                 message: "the summary was stopped before this part was sent".to_string(),
+            },
+            // A real producer (macalla-enhancers::endpoint's refused
+            // request): the log text names the address and the model.
+            Error::EnhanceRefused {
+                backend: "endpoint",
+                reason: macalla_core::CloudReason::KeyRefused,
+                message: "the request to https://api.mistral.ai/v1/chat/completions for model \
+                          mistral-5-nano failed: http status 401"
+                    .to_string(),
+            },
+            Error::ReplyCut {
+                backend: "apple-intelligence",
+                limit: 2_000,
             },
             // A real producer (macalla-engines::cloud): a note for the log
             // inside `what`, never fit to show.
@@ -720,8 +785,11 @@ mod tests {
             Error::NotWebVtt {
                 path: PathBuf::from("/tmp/meeting.vtt"),
             },
-            Error::SrtNotSupported {
+            Error::NotSrt {
                 path: PathBuf::from("/tmp/meeting.srt"),
+            },
+            Error::NotOtterTxt {
+                path: PathBuf::from("/tmp/meeting.txt"),
             },
             Error::MeetingFileRead {
                 path: PathBuf::from("/tmp/meeting.wav"),
@@ -734,11 +802,26 @@ mod tests {
             }),
             Error::StreamPanicked("the tap fell over".to_string()),
             Error::CallAudioFormatChanged,
+            Error::CallAudioDeviceChanged,
             Error::CallAudioStart(macalla_platform::system_audio::OpenError::CoreAudio {
                 step: macalla_platform::system_audio::Step::Start,
                 status: -1,
             }),
         ]
+    }
+
+    #[test]
+    fn a_reply_cut_at_its_limit_has_its_own_sentence_not_enhancements() {
+        let cut = core(&macalla_core::Error::ReplyCut {
+            backend: "apple-intelligence",
+            limit: 2_000,
+        });
+        assert_eq!(cut, crate::meeting_words::PART_REPLY_CUT);
+        let failed = core(&macalla_core::Error::Enhance {
+            backend: "apple-intelligence",
+            message: "Content contains 4099 tokens".to_string(),
+        });
+        assert_ne!(cut, failed);
     }
 
     #[test]
@@ -885,5 +968,31 @@ mod tests {
             sentence("already ends with a full stop."),
             "Already ends with a full stop."
         );
+    }
+
+    fn enhance_failed() -> macalla_session::Error {
+        macalla_session::Error::Core(macalla_core::Error::Enhance {
+            backend: "endpoint",
+            message: "no answer".to_string(),
+        })
+    }
+
+    #[test]
+    fn a_summary_failure_names_the_notes_model_only_when_one_wrote_it() {
+        use crate::files::SummaryChoiceKind::{Enhancement, NotesModel};
+        let unavailable = || macalla_session::Error::SummaryProviderUnavailable("x".to_string());
+        for error in [enhance_failed(), unavailable()] {
+            let notes = report_summary(NotesModel, &error);
+            assert!(notes.contains("notes model"), "{notes}");
+            assert!(!notes.contains("Enhancement"), "{notes}");
+            // With no notes model, the sentence is the one every other
+            // Enhancement failure already gets.
+            assert_eq!(report_summary(Enhancement, &error), say(&error));
+        }
+        // A failure that is not about the choice reads the same either way.
+        let read = macalla_session::Error::EmptyTranscript {
+            path: PathBuf::from("/tmp/meeting.vtt"),
+        };
+        assert_eq!(report_summary(NotesModel, &read), say(&read));
     }
 }

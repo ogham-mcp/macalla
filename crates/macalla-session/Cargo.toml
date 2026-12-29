@@ -34,6 +34,18 @@ apple-intelligence = ["macalla-enhancers/apple-intelligence"]
 # older than macOS 26, the backend is left out and reports itself
 # unavailable.
 translate-apple = ["macalla-translators/translate-apple"]
+# Seams for an app's own tests (`Summariser::asking_only`), never for a
+# build that ships. An app turns it on in its [dev-dependencies] only; with
+# the workspace's resolver 2, a dev-dependency's features reach only the
+# builds that compile tests, not `cargo build`.
+test-support = []
+# Windows system audio as a live meeting's Others voice. Off by default, and
+# no app turns it on: the meetings interface stays Mac-first on Windows until
+# the capture is checked on hardware, so without this a Windows build opens
+# no call audio and its meetings hear the microphone alone, as before the
+# capture existed. Does nothing off Windows. For that hardware check:
+# `cargo build -p macalla-desktop --features macalla-session/windows-call-audio`.
+windows-call-audio = []
 
 [dependencies]
 macalla-core.workspace = true
@@ -52,6 +64,8 @@ tracing.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# The hash an imported transcript is found by, so the same file is kept once.
+sha2.workspace = true
 
 # Which engines a platform ships with is decided here, once, and every app
 # inherits it (the app is complete with the default local engine for the
@@ -59,3 +73,7 @@ serde_json.workspace = true
 # off macOS it is Parakeet, from the dependency above.
 [target.'cfg(target_os = "macos")'.dependencies]
 macalla-engines = { workspace = true, features = ["engine-apple"] }
+# Plain fsync for the Markdown copy: std's sync_all asks Apple's drives to
+# flush their whole cache (F_FULLFSYNC), about 5 ms a file. Already in the
+# lock file through the CLI, at this version.
+libc = "0.2.189"

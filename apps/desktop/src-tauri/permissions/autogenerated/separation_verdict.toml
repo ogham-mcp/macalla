@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-separation-verdict"
+description = "Enables the separation_verdict command without any pre-configured scope."
+commands.allow = ["separation_verdict"]
+
+[[permission]]
+identifier = "deny-separation-verdict"
+description = "Denies the separation_verdict command without any pre-configured scope."
+commands.deny = ["separation_verdict"]

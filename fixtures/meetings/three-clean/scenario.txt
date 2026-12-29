@@ -1,0 +1,45 @@
+# SPDX-License-Identifier: MIT
+# Scenario three-clean: three Others voices plus You, no overlaps.
+# Format is documented in fixtures/meetings/README.md.
+# speaker|name|track|voice|rate
+# turn|id|speaker|timing|text
+title|Onboarding flow planning, three Others voices, no overlaps
+speaker|Sam|you|Samantha (English (US))|175
+speaker|Nora|others|Daniel|175
+speaker|Tomas|others|Moira|175
+speaker|Wren|others|Karen|175
+# voice|<renderer>|<speaker>|<voice>: voices for the qwen3 and phonon renderers
+voice|qwen3|Sam|vivian
+voice|qwen3|Nora|ryan
+voice|qwen3|Tomas|serena
+voice|qwen3|Wren|eric
+voice|phonon|Sam|Zoey
+voice|phonon|Nora|Preston
+voice|phonon|Tomas|Maeve
+voice|phonon|Wren|Alfie
+turn|t01|Nora|start=0.6|Right, thanks for joining. Today we need to settle the plan for the new onboarding flow.
+turn|t02|Sam|gap=0.3|Before we start, can I check that everyone has seen the draft I shared on Monday?
+turn|t03|Tomas|gap=0.25|I read it twice. The signup screens look fine, but I have a question about the permissions step.
+turn|t04|Wren|gap=0.4|I only skimmed it. The permissions step is the part I want to talk about too.
+turn|t05|Nora|gap=0.3|Good. Then let's start there. Tomas, what worries you?
+turn|t06|Tomas|gap=0.35|We ask for the microphone, notifications and contacts on the very first screen. Most people will say no to all three.
+turn|t07|Sam|gap=0.2|I would ask for each one only when the feature needs it.
+turn|t08|Wren|gap=0.3|That is how the older version worked, and it cut refusals by about a third.
+turn|t09|Nora|gap=0.25|Fine. So we ask late, one at a time. Does anyone object?
+turn|t10|Tomas|gap=0.4|No objection from me.
+turn|t11|Sam|gap=0.3|None from me either.
+turn|t12|Wren|gap=0.35|Agreed. But it changes the order of the tour, so the design needs another pass.
+turn|t13|Nora|gap=0.4|Okay. Tomas, can you take that?
+turn|t14|Tomas|gap=0.3|Yes. I can have new screens by Thursday.
+turn|t15|Sam|gap=0.25|What about the checklist on the home screen? Does it stay?
+turn|t16|Wren|gap=0.45|I would keep it, but shorten it to three items.
+turn|t17|Nora|gap=0.5|Let me explain why I think three is the right number. When we tested the long checklist last quarter, people finished the first two items and then stopped. The rest of the list looked like homework. In the interviews, several people told us they felt they were being graded. So I want the list to carry only the things that make the product useful on day one: connect an account, record a first note, and invite one person. Everything else moves into a help section that people can open when they want it. I also want a visible end. When the three items are done, the list disappears and the home screen shows their own notes instead. That small moment tells people they have finished setting up, and it gives the home screen back to the thing they came to do. If the numbers after release say we dropped something important, we can add one item back, but we start small.
+turn|t18|Tomas|gap=0.35|That makes sense to me. Can we measure the drop off at each item?
+turn|t19|Sam|gap=0.3|I can add the events this week. They are cheap to add.
+turn|t20|Wren|gap=0.4|And I will write the copy for the help section.
+turn|t21|Nora|gap=0.3|Good. Let's confirm the dates. Design on Thursday, events on Friday, and the copy by next Tuesday.
+turn|t22|Tomas|gap=0.25|Works for me.
+turn|t23|Sam|gap=0.3|Works for me too. One last thing: who tells the support team?
+turn|t24|Wren|gap=0.4|I will. I already have a meeting with them tomorrow.
+turn|t25|Nora|gap=0.3|Perfect. Thank you all. That is everything for today.
+turn|t26|Sam|gap=0.35|Thanks, everyone.

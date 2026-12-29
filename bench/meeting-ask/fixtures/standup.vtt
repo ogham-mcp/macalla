@@ -1,0 +1,45 @@
+WEBVTT
+
+NOTE Invented for a summary evaluation: no real people, no recorded speech.
+
+00:00:01.000 --> 00:00:14.000
+<v Ciara Doyle>Morning all. Did anyone watch the match on Saturday? No, do not tell me, I fell asleep in the second half. Right, quick standup, let us go round. Donal, you first.
+
+00:00:14.000 --> 00:00:28.000
+<v Donal Kearney>Morning. Yesterday I finished the export to CSV feature and merged it. Today I start on the import side. No blockers from me, although the coffee machine on this floor is broken again.
+
+00:00:28.000 --> 00:00:33.000
+<v Ciara Doyle>That is a facilities problem, not a standup problem. Niamh?
+
+00:00:33.000 --> 00:00:49.000
+<v Niamh Fitzgerald>Yesterday I got the login page redesign through review. Today I am moving on to the password reset screens. I do have a blocker, though. I can't start the reset emails until Patrick's mail service has a test inbox.
+
+00:00:49.000 --> 00:01:05.000
+<v Patrick Moran>Yeah, that one is mine. I am waiting on the infrastructure team to give us the staging credentials. I asked on Tuesday and still nothing. So that is my blocker, and it is holding Niamh up as well.
+
+00:01:05.000 --> 00:01:12.000
+<v Ciara Doyle>Okay, I will chase the infrastructure team after this. Patrick, what did you get done?
+
+00:01:12.000 --> 00:01:27.000
+<v Patrick Moran>I wrote the retry logic for the mail queue, so failed messages now try again three times. Today I will write tests for it, using a fake mail server until the real credentials arrive.
+
+00:01:27.000 --> 00:01:38.000
+<v Donal Kearney>Sorry, one more thing. The import side needs the file size limit decided. Does anyone know if product settled on fifty megabytes or a hundred?
+
+00:01:38.000 --> 00:01:48.000
+<v Ciara Doyle>Not yet. Last I heard they were still arguing about it. I will ask Sinead this afternoon. Until then assume fifty.
+
+00:01:48.000 --> 00:01:57.000
+<v Donal Kearney>Fine, that is a soft blocker really. I will start with the parsing and leave the limit as a setting.
+
+00:01:57.000 --> 00:02:07.000
+<v Niamh Fitzgerald>Also, I am off on Friday morning for a dentist appointment, so do not wait for me on anything before lunch.
+
+00:02:07.000 --> 00:02:20.000
+<v Ciara Doyle>Noted. For me, yesterday I spent most of the day in planning meetings, which I do not recommend. Today I am writing up the release checklist and chasing those credentials.
+
+00:02:20.000 --> 00:02:26.000
+<v Patrick Moran>If it helps, the request number for the credentials is on the ticket.
+
+00:02:26.000 --> 00:02:31.000
+<v Ciara Doyle>Perfect, thanks. Anything else? No? Grand. Same time tomorrow.

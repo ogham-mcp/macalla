@@ -49,8 +49,8 @@ impl CaptureChain {
 
     /// Put zeros where the ring dropped samples, as many as it dropped, so
     /// what comes out keeps the device's clock: a source that promises no
-    /// gaps needs this, as a live meeting's second voice does. Off by
-    /// default; the microphone does not use it yet.
+    /// gaps needs this, as both voices of a live meeting do. Off by
+    /// default; the microphone and the system-audio tap both turn it on.
     ///
     /// The zeros go after what the poll that first sees the loss drained.
     /// The ring drops only while it is full, and while it is full nothing
@@ -104,6 +104,20 @@ impl CaptureChain {
         self.poll_into(out)?;
         self.resampler.finish_into(out)?;
         Ok(out.len() - before)
+    }
+
+    /// How much of what this chain has drained from the ring is still held
+    /// back, counted in 16 kHz output samples: what the input read so far
+    /// is worth at 16 kHz, less what has come out. A resampling chain
+    /// keeps part of a chunk, and its filter's delay, until more input
+    /// pushes it through; [`CaptureChain::finish_into`] lets it all out,
+    /// after which this is 0. A chain at 16 kHz holds nothing back.
+    ///
+    /// So the audio that has come out ends this many samples before the
+    /// last input read from the ring, to within one sample: a part-frame
+    /// waiting in the chain for its other channels is not counted.
+    pub fn held(&self) -> u64 {
+        self.resampler.held()
     }
 
     /// Samples lost because the pipeline thread fell behind the callback.
@@ -251,6 +265,56 @@ mod tests {
         let mut out = Vec::new();
         chain.poll_into(&mut out).expect("poll");
         assert_eq!(out, [1.0, 2.0]);
+    }
+
+    /// Feed `chain` `frames` mono frames at its rate in callback-sized
+    /// blocks, polling after each, and check that what came out plus what
+    /// it says it holds is the input's length at 16 kHz.
+    fn held_plus_out_is_the_input(rate: u32, frames_list: &[usize]) {
+        for &frames in frames_list {
+            let (mut sink, source) = capture_ring(frames + 1_024, 1);
+            let mut chain = CaptureChain::new(source, 1, rate).expect("chain");
+            let audio = interleaved_tone(440.0, rate, 1, frames as f32 / rate as f32);
+            assert_eq!(audio.len(), frames);
+            let mut out = Vec::new();
+            let mut fed = 0usize;
+            for block in audio.chunks(441) {
+                sink.write(block);
+                fed += block.len();
+                chain.poll_into(&mut out).expect("poll");
+                let owed = (fed as f64 * f64::from(SAMPLE_RATE) / f64::from(rate)).round() as u64;
+                assert_eq!(
+                    out.len() as u64 + chain.held(),
+                    owed,
+                    "{rate} Hz after {fed} frames: {} out, {} held",
+                    out.len(),
+                    chain.held()
+                );
+            }
+            chain.finish_into(&mut out).expect("finish");
+            assert_eq!(chain.held(), 0, "{rate} Hz: nothing held after the finish");
+        }
+    }
+
+    #[test]
+    fn a_48k_chain_holds_back_exactly_what_has_not_come_out() {
+        held_plus_out_is_the_input(48_000, &[300, 1_023, 1_024, 4_800, 48_000, 50_001]);
+    }
+
+    #[test]
+    fn a_24k_chain_holds_back_exactly_what_has_not_come_out() {
+        held_plus_out_is_the_input(24_000, &[300, 1_023, 1_024, 2_400, 24_000, 25_001]);
+    }
+
+    #[test]
+    fn a_16k_chain_holds_nothing_back() {
+        let (mut sink, source) = capture_ring(4_096, 1);
+        let mut chain = CaptureChain::new(source, 1, SAMPLE_RATE).expect("chain");
+        sink.write(&[0.5; 1_000]);
+        let mut out = Vec::new();
+        chain.poll_into(&mut out).expect("poll");
+        assert_eq!(out.len(), 1_000);
+        assert_eq!(chain.held(), 0);
     }
 
     #[test]

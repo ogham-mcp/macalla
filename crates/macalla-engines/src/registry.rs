@@ -65,11 +65,25 @@ pub struct EngineInfo {
 /// Every engine this build knows about, whether or not it can run.
 ///
 /// Includes engines that are not compiled in, so the settings screen can
-/// describe an engine it cannot open rather than silently omitting it.
+/// describe an engine it cannot open rather than silently omitting it. A
+/// catalogue model that is not for transcription is no engine and is left
+/// out ([`crate::models::Purpose`]).
 pub fn engines() -> Vec<EngineInfo> {
+    engines_in(&crate::models::Store::shared())
+}
+
+/// [`engines`], with each downloaded model's state read from `store`.
+pub fn engines_in(store: &crate::models::Store) -> Vec<EngineInfo> {
     let mut all = vec![apple_info()];
-    all.extend(crate::models::catalogue().iter().map(downloaded_info));
+    all.extend(transcription_models().map(|spec| downloaded_info(spec, store)));
     all
+}
+
+/// The catalogue's models an engine runs on.
+fn transcription_models() -> impl Iterator<Item = &'static ModelSpec> {
+    crate::models::catalogue()
+        .iter()
+        .filter(|m| m.purpose() == crate::models::Purpose::Transcription)
 }
 
 fn apple_info() -> EngineInfo {
@@ -130,8 +144,8 @@ fn apple_state() -> (Availability, Vec<String>, Vec<String>) {
 /// An engine that runs on a downloaded model. What its card says comes from
 /// the model's catalogue entry, so adding a model on transcribe.cpp is one
 /// entry there and nothing here.
-fn downloaded_info(spec: &'static ModelSpec) -> EngineInfo {
-    let (availability, languages) = downloaded_state(spec);
+fn downloaded_info(spec: &'static ModelSpec, store: &crate::models::Store) -> EngineInfo {
+    let (availability, languages) = downloaded_state(spec, store);
     EngineInfo {
         id: spec.engine,
         name: spec.engine_name,
@@ -148,8 +162,8 @@ fn downloaded_info(spec: &'static ModelSpec) -> EngineInfo {
 /// store is looked at on every call because a download can finish while the
 /// app is open and the card must follow.
 #[cfg(feature = "engine-transcribe")]
-fn downloaded_state(spec: &ModelSpec) -> (Availability, Vec<String>) {
-    if crate::models::Store::shared().installed(spec).is_some() {
+fn downloaded_state(spec: &ModelSpec, store: &crate::models::Store) -> (Availability, Vec<String>) {
+    if store.installed(spec).is_some() {
         return (
             Availability::Ready,
             spec.languages.iter().map(|l| l.to_string()).collect(),
@@ -165,7 +179,10 @@ fn downloaded_state(spec: &ModelSpec) -> (Availability, Vec<String>) {
 }
 
 #[cfg(not(feature = "engine-transcribe"))]
-fn downloaded_state(_spec: &ModelSpec) -> (Availability, Vec<String>) {
+fn downloaded_state(
+    _spec: &ModelSpec,
+    _store: &crate::models::Store,
+) -> (Availability, Vec<String>) {
     (Availability::NotCompiledIn, Vec::new())
 }
 
@@ -194,9 +211,52 @@ pub fn default_engine_id() -> &'static str {
     crate::default_engine_id()
 }
 
-/// Look one up by id.
+/// Look one up by id. Besides [`engines`], this finds an engine whose model
+/// the catalogue replaced while its file is still whole in the store
+/// ([`crate::models::kept_replaced_in`]): never listed or offered, but a
+/// stored choice of it keeps working until its replacement is downloaded.
 pub fn find(id: &str) -> Option<EngineInfo> {
-    engines().into_iter().find(|e| e.id == id)
+    find_in(id, &crate::models::Store::shared())
+}
+
+/// [`find`], reading the model files in `store`.
+pub fn find_in(id: &str, store: &crate::models::Store) -> Option<EngineInfo> {
+    find_among(id, store, crate::models::REPLACED)
+}
+
+/// [`find_in`] over the replaced-model table `replaced`, for a test.
+fn find_among(
+    id: &str,
+    store: &crate::models::Store,
+    replaced: &'static [crate::models::Replaced],
+) -> Option<EngineInfo> {
+    engines_in(store)
+        .into_iter()
+        .find(|e| e.id == id)
+        .or_else(|| {
+            crate::models::kept_replaced_among(id, store, replaced)
+                .map(|spec| downloaded_info(spec, store))
+        })
+}
+
+/// The model engine `id` opens on, by what `store` holds: a catalogue
+/// engine's, or a replaced engine's while its file is whole
+/// ([`crate::models::kept_replaced_in`]).
+#[cfg_attr(not(feature = "engine-transcribe"), allow(dead_code))]
+fn open_model_in(id: &str, store: &crate::models::Store) -> Option<&'static ModelSpec> {
+    open_model_among(id, store, crate::models::REPLACED)
+}
+
+/// [`open_model_in`] over the replaced-model table `replaced`, for a test.
+#[cfg_attr(not(feature = "engine-transcribe"), allow(dead_code))]
+fn open_model_among(
+    id: &str,
+    store: &crate::models::Store,
+    replaced: &'static [crate::models::Replaced],
+) -> Option<&'static ModelSpec> {
+    transcription_models()
+        .find(|m| m.engine == id)
+        .or_else(|| crate::models::kept_replaced_among(id, store, replaced))
 }
 
 /// Whether an engine's model can give its own clean transcript, with
@@ -251,7 +311,7 @@ pub fn open(id: &str, language: &str) -> Result<Box<dyn SttEngine>> {
     if id == crate::apple::ENGINE_ID {
         return Ok(Box::new(crate::apple::AppleEngine::new(language)));
     }
-    let model = crate::models::catalogue().iter().find(|m| m.engine == id);
+    let model = open_model_in(id, &crate::models::Store::shared());
     match model {
         #[cfg(feature = "engine-transcribe")]
         Some(spec) => open_downloaded(spec, language),
@@ -326,6 +386,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_replaced_engine_is_found_and_opened_only_while_its_file_is_whole() {
+        let (table, store, dir) = crate::models::tests::small_replaced("registry-replaced");
+        let old = &table[0].old;
+        let part = dir.join(format!("{}.part", old.file));
+        // Only part of its file: neither found nor opened.
+        std::fs::write(&part, b"part").unwrap();
+        assert_eq!(
+            find_among("whisper-medium", &store, table).map(|e| e.id),
+            None
+        );
+        assert_eq!(open_model_among("whisper-medium", &store, table), None);
+        std::fs::remove_file(&part).unwrap();
+        // The whole file: found, ready where the runtime is built in, and
+        // opened from that file -- yet never listed.
+        std::fs::write(store.path_for(old), vec![0u8; old.bytes as usize]).unwrap();
+        let info = find_among("whisper-medium", &store, table).expect("found");
+        assert_eq!(info.id, "whisper-medium");
+        assert_eq!(info.model, Some("whisper-medium"));
+        if cfg!(feature = "engine-transcribe") {
+            assert_eq!(info.availability, Availability::Ready);
+        } else {
+            assert_eq!(info.availability, Availability::NotCompiledIn);
+        }
+        assert_eq!(open_model_among("whisper-medium", &store, table), Some(old));
+        assert!(engines_in(&store).iter().all(|e| e.id != "whisper-medium"));
+        // A catalogue engine is found and opened as before.
+        assert_eq!(
+            open_model_among("whisper-large-v3-turbo", &store, table).map(|m| m.id),
+            Some("whisper-large-v3-turbo")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn only_the_cohere_engines_offer_a_clean_transcript() {
         assert!(offers_clean_transcript("cohere-transcribe-2"));
         assert!(offers_clean_transcript("cohere-transcribe-2-nano"));
@@ -367,6 +461,21 @@ mod tests {
             "not having {missing} must not block dictating in a language you do have"
         );
         assert!(step.detail.contains(missing), "got: {}", step.detail);
+    }
+
+    #[test]
+    fn no_engine_runs_on_the_speaker_separation_model() {
+        // It is in the catalogue, to download, but it writes no words: no
+        // engine picker or engine choice may offer it.
+        let separation = crate::models::NEMOTRON_DIARIZATION;
+        assert!(crate::models::find(separation.id).is_some());
+        for e in engines() {
+            assert_ne!(e.model, Some(separation.id), "{} runs on it", e.id);
+            assert!(!e.id.is_empty(), "an engine with no id: {e:?}");
+        }
+        assert!(find(separation.engine).is_none());
+        assert!(open(separation.engine, "en").is_err());
+        assert!(!offers_clean_transcript(separation.engine));
     }
 
     #[test]

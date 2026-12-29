@@ -66,3 +66,10 @@ docs/*.zip
 # Crash reports and voice-test logs: they carry this Mac's crash reporter key and
 # local paths.
 docs/bugs/
+
+# Python bytecode from bench/ and fixtures/ scripts
+__pycache__/
+
+# Diarization benchmark output (hypothesis RTTMs, per-run JSON), from
+# bench/diarize_scores.sh
+bench/out/

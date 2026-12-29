@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-gpu-allowed"
+description = "Enables the gpu_allowed command without any pre-configured scope."
+commands.allow = ["gpu_allowed"]
+
+[[permission]]
+identifier = "deny-gpu-allowed"
+description = "Denies the gpu_allowed command without any pre-configured scope."
+commands.deny = ["gpu_allowed"]

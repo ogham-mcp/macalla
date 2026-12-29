@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-library-summary-error"
+description = "Enables the library_summary_error command without any pre-configured scope."
+commands.allow = ["library_summary_error"]
+
+[[permission]]
+identifier = "deny-library-summary-error"
+description = "Denies the library_summary_error command without any pre-configured scope."
+commands.deny = ["library_summary_error"]

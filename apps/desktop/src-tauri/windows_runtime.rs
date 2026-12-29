@@ -90,14 +90,15 @@ fn windows_runtime_source() -> Option<std::path::PathBuf> {
 const TRANSCRIBE_RUNTIME_DIR: &str = "windows-runtime/transcribe";
 
 /// On Windows x64, copy transcribe.cpp's runtime DLLs into
-/// `windows-runtime/transcribe/`: the library itself, ggml's core, and one
-/// CPU module per instruction-set level, of which the app loads the best
-/// one the PC runs (see macalla-engines' Cargo.toml). transcribe-cpp reports
-/// their folders as build metadata, which reaches this crate because it
-/// depends on transcribe-cpp directly. The folder is emptied first, so a
-/// module dropped upstream never lingers in an installer. Fails the build
-/// when no CPU module is found, rather than producing an installer whose
-/// engines cannot start. Does nothing for any other target.
+/// `windows-runtime/transcribe/`: the library itself, ggml's core, one CPU
+/// module per instruction-set level, of which the app loads the best one the
+/// PC runs, and the Vulkan module for a graphics card (see macalla-engines'
+/// Cargo.toml). transcribe-cpp reports their folders as build metadata, which
+/// reaches this crate because it depends on transcribe-cpp directly. The
+/// folder is emptied first, so a module dropped upstream never lingers in an
+/// installer. Fails the build when the CPU modules or the Vulkan module are
+/// missing, rather than producing an installer whose engines cannot start or
+/// never use the graphics card. Does nothing for any other target.
 fn stage_transcribe_runtime() {
     use std::path::{Path, PathBuf};
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows")
@@ -140,6 +141,12 @@ fn stage_transcribe_runtime() {
     let cpu_modules = copied.iter().filter(|n| n.to_ascii_lowercase().starts_with("ggml-cpu")).count();
     if cpu_modules == 0 {
         panic!("no ggml-cpu module among transcribe.cpp's DLLs in {sources:?}: {copied:?}");
+    }
+    // The graphics-card module is optional at run time (a PC without a Vulkan
+    // driver skips it) but not in the installer: an installer without it would
+    // quietly leave every PC on the CPU.
+    if !copied.iter().any(|n| n.eq_ignore_ascii_case("ggml-vulkan.dll")) {
+        panic!("no ggml-vulkan.dll among transcribe.cpp's DLLs in {sources:?}: {copied:?}");
     }
     println!(
         "cargo:warning=staged {} transcribe.cpp DLL(s), {cpu_modules} CPU module(s)",

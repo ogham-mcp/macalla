@@ -1,0 +1,19 @@
+﻿7
+00:00:01.000 --> 00:00:04.500   
+<i>Thanks</i> for joining.   
+Today is the <b>release</b> review.
+
+11
+00:00:05.000 --> 00:00:09.000
+We ship on Friday.
+
+3
+00:00:09.500 -> 00:00:12.000
+This block has a broken arrow.
+
+
+00:00:12.500 --> 00:00:15.000
+Agreed, <font color="#ffffff">no blockers</font>.
+
+
+

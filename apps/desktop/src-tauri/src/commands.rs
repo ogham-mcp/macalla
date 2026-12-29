@@ -5,6 +5,7 @@
 
 use crate::command_error::{CommandError, OrSay};
 use macalla_core::onboarding::StepState;
+use macalla_engines::models::{ModelSpec, Purpose};
 use macalla_engines::registry::{self, Availability};
 use macalla_platform::secrets::SecretStore;
 use macalla_session::providers::{self, Kind};
@@ -15,6 +16,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct About {
     pub version: String,
+    /// The version as the foot of the sidebar says it.
+    pub version_line: String,
     /// The short commit this was built from, `-dirty` when the tree had
     /// uncommitted changes, `unknown` outside a git checkout. Data, not
     /// words: interim builds share a version, and this ties a report to
@@ -121,12 +124,13 @@ fn attribution_for(id: &str) -> Option<(&'static str, &'static str)> {
     }
     macalla_engines::models::catalogue()
         .iter()
+        .filter(|m| m.purpose() == Purpose::Transcription)
         .find(|m| m.engine == id && !m.attribution.is_empty())
         .map(|m| (m.licence, m.attribution))
 }
 
 fn about_summary() -> About {
-    let attributions = registry::engines()
+    let mut attributions: Vec<Attribution> = registry::engines()
         .into_iter()
         .filter_map(|e| {
             let (licence, notice) = attribution_for(e.id)?;
@@ -138,8 +142,22 @@ fn about_summary() -> About {
             })
         })
         .collect();
+    // Models no engine runs on, such as speaker separation, are not in the
+    // registry; their credit comes from the catalogue entry all the same.
+    attributions.extend(
+        macalla_engines::models::catalogue()
+            .iter()
+            .filter(|m| m.purpose() != Purpose::Transcription && !m.attribution.is_empty())
+            .map(|m| Attribution {
+                name: m.name.to_string(),
+                licence: m.licence.to_string(),
+                notice: m.attribution.to_string(),
+                status: status_for(&download_availability(m)),
+            }),
+    );
     About {
         version: env!("CARGO_PKG_VERSION").to_string(),
+        version_line: crate::about_words::version_line(env!("CARGO_PKG_VERSION")),
         commit: env!("MACALLA_COMMIT").to_string(),
         licence: "MIT".to_string(),
         attributions,
@@ -150,7 +168,7 @@ fn about_summary() -> About {
 /// Find engine `id` and refuse it unless it is ready to dictate on: a chosen
 /// engine with no model would leave the app mute. Used by
 /// [`transcription_choose`]'s local branch.
-fn ready_local_engine(id: &str) -> Result<registry::EngineInfo, CommandError> {
+pub(crate) fn ready_local_engine(id: &str) -> Result<registry::EngineInfo, CommandError> {
     let info = registry::find(id)
         .ok_or_else(|| CommandError::from("That is not an engine Macalla knows about."))?;
     if !info.availability.is_ready() {
@@ -252,6 +270,9 @@ pub fn transcription_choose(
     dictator: tauri::State<'_, crate::dictation::Dictator>,
     choice: TranscriptionChoice,
 ) -> Result<(), CommandError> {
+    // Either choice also clears an engine the setup checklist left waiting
+    // on its download, in the same lock that writes it, so a late landing
+    // never overrides this one.
     transcription_choose_with(
         &history,
         &macalla_platform::secrets::SystemSecrets::new(),
@@ -572,7 +593,7 @@ pub fn dictionary_info(
 
 pub(crate) fn dictionary_path(app: &tauri::AppHandle) -> Result<std::path::PathBuf, CommandError> {
     crate::dictionary::ensure(app)
-        .or_say("Could not open the dictionary file. Check it on the Dictionary card.")
+        .or_say("Could not open the dictionary file. Check it on the Dictionary page.")
 }
 
 /// Tell the dictation thread the file changed, so the next dictation uses it.
@@ -731,7 +752,7 @@ pub fn input_device(dictator: tauri::State<'_, crate::dictation::Dictator>) -> O
 
 /// The system default row, then the saved choice's row if it is no longer
 /// among `names`, then every connected device -- the order and the entries
-/// the Microphone card's `<select>` has always shown (`App.tsx`'s
+/// the Microphone card's `<select>` has always shown (`pages/DictationPage.tsx`'s
 /// `MicrophoneCard`), and what the tray's Microphone submenu mirrors.
 pub(crate) fn microphone_rows(
     names: &[String],
@@ -1577,9 +1598,31 @@ pub fn cleanup_choose(
     choice: CleanupChoiceView,
 ) -> Result<(), CommandError> {
     let whole = cleanup_whole(&dictator);
-    if let Some(command) = cleanup_choose_command(&history, &choice, whole)? {
-        dictator.send(command);
+    cleanup_choose_then(
+        &history,
+        &choice,
+        whole,
+        |command| dictator.send(command),
+        || crate::dictation::warm_cleanup(history.inner().clone()),
+    )
+}
+
+/// [`cleanup_choose`]'s work, with the dictation command and the warm-up
+/// passed in so a test sends neither: store `choice`, `send` what dictation
+/// needs ([`cleanup_choose_command`]), then `warm` the stored choice's models
+/// so what they refuse is learned before the person dictates with them (one
+/// already known sends nothing). A refused choice does neither.
+fn cleanup_choose_then(
+    history: &crate::history::HistoryHandle,
+    choice: &CleanupChoiceView,
+    whole: bool,
+    send: impl FnOnce(crate::dictation::Command),
+    warm: impl FnOnce(),
+) -> Result<(), CommandError> {
+    if let Some(command) = cleanup_choose_command(history, choice, whole)? {
+        send(command);
     }
+    warm();
     Ok(())
 }
 
@@ -1626,6 +1669,70 @@ pub struct ModelsOverview {
     /// `None` before the dictation thread's first open, in which case the
     /// page shows the stored choice alone, with no "in use" claim.
     pub in_use: Option<OpenedStatusView>,
+    /// The Speaker separation card: an optional download, never an engine.
+    pub speaker_separation: SpeakerSeparationView,
+    /// Models Macalla no longer offers whose files are still on this
+    /// computer, each a row the Transcription card offers to remove.
+    pub replaced: Vec<crate::models::ReplacedModelView>,
+    /// The Notes model card: a model on the person's own server for
+    /// summaries, never pulled by Macalla.
+    pub notes_model: NotesModelView,
+}
+
+/// The Models page's Speaker separation card. Its download state comes from
+/// the models list (`models.rs`), joined by `model`.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct SpeakerSeparationView {
+    /// The catalogue id, for download and remove.
+    pub model: String,
+    /// The model's name, as data.
+    pub name: String,
+    pub heading: String,
+    pub about: String,
+    /// Why the model is wanted, under `about`.
+    pub needed: String,
+    /// The row's size line.
+    pub size: String,
+}
+
+fn speaker_separation_view(hears_call: bool) -> SpeakerSeparationView {
+    use crate::engine_words as words;
+    let (about, needed) = if hears_call {
+        (
+            words::SPEAKER_SEPARATION_ABOUT,
+            words::SPEAKER_SEPARATION_NEEDED,
+        )
+    } else {
+        (
+            words::SPEAKER_SEPARATION_ABOUT_FILES,
+            words::SPEAKER_SEPARATION_NEEDED_FILES,
+        )
+    };
+    let model = macalla_engines::models::NEMOTRON_DIARIZATION;
+    SpeakerSeparationView {
+        model: model.id.to_string(),
+        name: model.name.to_string(),
+        heading: crate::engine_words::SPEAKER_SEPARATION_HEADING.to_string(),
+        about: about.to_string(),
+        needed: needed.to_string(),
+        size: crate::engine_words::speaker_separation_size(model.megabytes()),
+    }
+}
+
+/// Ready once the file is in the store, a download until then: the About
+/// line's status for a model no engine runs on.
+fn download_availability(spec: &ModelSpec) -> Availability {
+    if macalla_engines::models::Store::shared()
+        .installed(spec)
+        .is_some()
+    {
+        Availability::Ready
+    } else {
+        Availability::NeedsDownload {
+            name: spec.name.to_string(),
+            megabytes: spec.megabytes(),
+        }
+    }
 }
 
 /// Mirrors the fields of [`crate::dictation::OpenedStatus`] the Models page
@@ -1675,6 +1782,7 @@ fn models_overview_with(
     preview_engine_id: &str,
     cleanup_chosen: CleanupChoiceView,
     in_use: Option<OpenedStatusView>,
+    notes_model: NotesModelView,
 ) -> ModelsOverview {
     ModelsOverview {
         transcription: transcription_option_views(keys, chosen, chosen_model),
@@ -1691,6 +1799,13 @@ fn models_overview_with(
             })
             .collect(),
         in_use,
+        speaker_separation: speaker_separation_view(
+            macalla_session::live_meeting::HEARS_CALL_AUDIO,
+        ),
+        // Filled by `models_overview` from the machine's store, so this
+        // stays free of it.
+        replaced: Vec::new(),
+        notes_model,
     }
 }
 
@@ -1716,14 +1831,33 @@ pub fn models_overview(
     let preview_engine_id = history
         .engine_choice()
         .unwrap_or_else(|| macalla_engines::default_engine_id().to_string());
-    models_overview_with(
+    // The Notes model card starts from the cleanup server's address, where a
+    // person running Ollama most likely has it.
+    let cleanup_server = match history.cleanup_choice() {
+        crate::history::CleanupChoice::Server { address, .. } => Some(address),
+        _ => None,
+    };
+    let mut overview = models_overview_with(
         &macalla_platform::secrets::SystemSecrets::new(),
         chosen.as_deref(),
         chosen_model.as_deref(),
         &preview_engine_id,
         history.cleanup_choice().into(),
         dictator.status().map(OpenedStatusView::from),
-    )
+        notes_model_view(
+            macalla_platform::memory::total_memory_bytes(),
+            history.notes_model_choice(),
+            cleanup_server.as_deref(),
+        ),
+    );
+    // The engine the open session runs, not only the stored choice: just
+    // after a replacement lands they can differ until the switch is done.
+    let live = dictator.status().and_then(|status| status.local_engine());
+    overview.replaced = crate::models::replaced_views(
+        &macalla_engines::models::Store::shared(),
+        crate::models::running_engine(live, &preview_engine_id),
+    );
+    overview
 }
 
 /// One exact model id's measured accuracy on cleanup, mirroring
@@ -1784,6 +1918,220 @@ fn server_models_with(address: &str) -> Result<ServerModelsView, CommandError> {
 #[tauri::command(async)]
 pub fn server_models(address: String) -> Result<ServerModelsView, CommandError> {
     server_models_with(&address)
+}
+
+// ------------------------------------------------------------ notes model
+
+/// A notes model chosen for summaries, as the page sends and shows it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NotesChoiceView {
+    pub address: String,
+    pub model: String,
+}
+
+/// One row of the Notes model card.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct NotesModelRowView {
+    pub name: String,
+    /// The tag the model is pulled by, and the name Copy puts on the
+    /// clipboard.
+    pub tag: String,
+    /// Every exact name a server may list it under, the tag first: a listed
+    /// model with one of these ids is ready, and choosing it sends that
+    /// listed name, which is the one the server answers to.
+    pub listed_as: Vec<String>,
+    /// Its size and licence, worded.
+    pub detail: String,
+    /// The `ollama pull` line, as data.
+    pub command: String,
+    /// This machine is known to have less memory than this model needs when
+    /// it runs here. Under a checked server on this machine, the row shows
+    /// `words.needs_memory` and cannot be chosen; a name that resolves here
+    /// is refused when chosen, in the same words. A server elsewhere may use
+    /// it whatever this machine has.
+    pub needs_more_memory_here: bool,
+}
+
+/// The Notes model card's wording, from `notes_words`.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct NotesWordsView {
+    pub heading: &'static str,
+    pub about: &'static str,
+    pub needs_memory: &'static str,
+    pub how: &'static str,
+    pub address_label: &'static str,
+    pub check: &'static str,
+    pub copy: &'static str,
+    pub copied: &'static str,
+    pub check_first: &'static str,
+    pub ready: &'static str,
+    pub not_on_server: &'static str,
+    pub use_label: &'static str,
+    pub in_use: &'static str,
+    pub clear: &'static str,
+    pub remote: &'static str,
+}
+
+/// The Models page's Notes model card.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct NotesModelView {
+    pub models: Vec<NotesModelRowView>,
+    /// The notes model summaries use now, or `None` for the cleanup choice.
+    pub chosen: Option<NotesChoiceView>,
+    /// The sentence naming `chosen`.
+    pub chosen_line: Option<String>,
+    /// The server address the card starts with: the chosen model's, else the
+    /// cleanup choice's server, else empty.
+    pub address: String,
+    /// The chosen server is not this machine, so the card says where
+    /// transcripts go without waiting for Check.
+    pub remote: bool,
+    pub words: NotesWordsView,
+}
+
+/// "6.15" for 6150 MB: gigabytes to two places, as Ollama reports sizes.
+fn gigabytes(size_mb: u32) -> String {
+    format!("{}.{:02}", size_mb / 1000, (size_mb % 1000) / 10)
+}
+
+fn notes_model_view(
+    total_memory: Option<u64>,
+    chosen: Option<crate::history::NotesModelChoice>,
+    cleanup_server: Option<&str>,
+) -> NotesModelView {
+    use crate::notes_words as words;
+    use macalla_session::choice::{notes_model, notes_model_fits, NotesServerPlace, NOTES_MODELS};
+    let chosen_line = chosen.as_ref().map(|c| {
+        let name = notes_model(&c.model).map_or(c.model.as_str(), |m| m.name);
+        words::chosen(name, &c.address)
+    });
+    let remote = chosen
+        .as_ref()
+        .is_some_and(|c| !macalla_session::choice::is_loopback(&c.address));
+    NotesModelView {
+        models: NOTES_MODELS
+            .iter()
+            .map(|m| NotesModelRowView {
+                name: m.name.to_string(),
+                tag: m.tag.to_string(),
+                detail: words::detail(&gigabytes(m.size_mb), m.licence),
+                command: m.pull_command(),
+                listed_as: m.listed_names().into_iter().map(str::to_string).collect(),
+                needs_more_memory_here: !notes_model_fits(
+                    m,
+                    total_memory,
+                    NotesServerPlace::ThisMac,
+                ),
+            })
+            .collect(),
+        address: chosen
+            .as_ref()
+            .map(|c| c.address.clone())
+            .or_else(|| cleanup_server.map(str::to_string))
+            .unwrap_or_default(),
+        chosen: chosen.map(|c| NotesChoiceView {
+            address: c.address,
+            model: c.model,
+        }),
+        chosen_line,
+        remote,
+        words: NotesWordsView {
+            heading: words::HEADING,
+            about: words::ABOUT,
+            needs_memory: words::NEEDS_MEMORY,
+            how: words::HOW,
+            address_label: words::ADDRESS_LABEL,
+            check: words::CHECK,
+            copy: words::COPY,
+            copied: words::COPIED,
+            check_first: words::CHECK_FIRST,
+            ready: words::READY,
+            not_on_server: words::NOT_ON_SERVER,
+            use_label: words::USE,
+            in_use: words::IN_USE,
+            clear: words::CLEAR,
+            remote: words::REMOTE,
+        },
+    }
+}
+
+/// The plain-function core of [`notes_model_choose`]: checked in the
+/// session ([`macalla_session::choice::validate_notes_choice`]) against
+/// `total_memory` and, for a name, `resolve`, the reason worded here, the
+/// address trimmed as the page's Check sends it.
+fn notes_model_choose_with(
+    history: &crate::history::HistoryHandle,
+    choice: Option<&NotesChoiceView>,
+    total_memory: Option<u64>,
+    resolve: &dyn Fn(&str) -> Option<Vec<std::net::IpAddr>>,
+) -> Result<(), CommandError> {
+    use macalla_session::choice::{validate_notes_choice, NotesChoice, NotesChoiceProblem};
+    let Some(choice) = choice else {
+        return history.set_notes_model_choice(None);
+    };
+    let session = NotesChoice {
+        address: choice.address.trim().to_string(),
+        model: choice.model.clone(),
+    };
+    validate_notes_choice(&session, total_memory, resolve).map_err(|problem| match problem {
+        NotesChoiceProblem::NoAddress => CommandError::from(crate::notes_words::NO_ADDRESS),
+        NotesChoiceProblem::NotOffered => {
+            CommandError::from(crate::notes_words::not_offered(&session.model))
+        }
+        NotesChoiceProblem::ThisMacTooSmall => CommandError::from(crate::notes_words::NEEDS_MEMORY),
+    })?;
+    history.set_notes_model_choice(Some(&crate::history::NotesModelChoice {
+        address: session.address,
+        model: session.model,
+    }))
+}
+
+/// The addresses `host` resolves to, through the system resolver, or `None`
+/// when the lookup fails. Blocking: call it off the main thread.
+fn resolve_host(host: &str) -> Option<Vec<std::net::IpAddr>> {
+    use std::net::ToSocketAddrs;
+    (host, 0u16)
+        .to_socket_addrs()
+        .ok()
+        .map(|found| found.map(|a| a.ip()).collect())
+}
+
+/// Write meeting and file summaries with the notes model `choice` from now
+/// on, or with the cleanup choice again for `None`. Dictation's cleanup is
+/// not changed, so the dictation thread is not told. Async, with the work on
+/// a blocking thread: a server named by a hostname is looked up, and a
+/// lookup can block.
+#[tauri::command]
+pub async fn notes_model_choose(
+    history: tauri::State<'_, crate::history::HistoryHandle>,
+    choice: Option<NotesChoiceView>,
+) -> Result<(), CommandError> {
+    let history = history.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        notes_model_choose_with(
+            &history,
+            choice.as_ref(),
+            macalla_platform::memory::total_memory_bytes(),
+            &resolve_host,
+        )
+    })
+    .await
+    .map_err(|e| CommandError::from(e.to_string()))?
+}
+
+/// The pull command for the notes model tagged `tag`, refused for any other.
+fn notes_pull_text(tag: &str) -> Result<String, CommandError> {
+    macalla_session::choice::notes_model(tag)
+        .map(|m| m.pull_command())
+        .ok_or_else(|| crate::notes_words::not_offered(tag).into())
+}
+
+/// Put a notes model's `ollama pull` line on the clipboard.
+#[tauri::command]
+pub fn notes_model_copy(tag: String) -> Result<(), CommandError> {
+    use macalla_platform::paste::{Clipboard, SystemClipboard};
+    let text = notes_pull_text(&tag)?;
+    Ok(SystemClipboard::new().and_then(|mut c| c.write_text(&text))?)
 }
 
 // -------------------------------------------------------- openrouter_models
@@ -2042,7 +2390,25 @@ pub fn pool_models(
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use macalla_platform::secrets::MemoryStore;
+
+    #[test]
+    fn the_speaker_separation_card_promises_a_calls_voices_only_where_it_is_heard() {
+        let heard = speaker_separation_view(true);
+        assert_eq!(heard.about, crate::engine_words::SPEAKER_SEPARATION_ABOUT);
+        assert_eq!(heard.needed, crate::engine_words::SPEAKER_SEPARATION_NEEDED);
+        let not_heard = speaker_separation_view(false);
+        assert_eq!(
+            not_heard.about,
+            "Tells apart the voices in a recording you open on the Files page, up to eight, on \
+             this computer."
+        );
+        assert_eq!(
+            not_heard.needed,
+            "Needed to tell speakers apart in recordings you open on the Files page."
+        );
+    }
 
     #[test]
     fn the_clean_transcript_switch_is_offered_for_a_local_cohere_engine_only() {
@@ -2225,6 +2591,7 @@ mod tests {
             macalla_engines::default_engine_id(),
             CleanupChoiceView::Off,
             None,
+            notes_model_view(None, None, None),
         )
     }
 
@@ -2433,6 +2800,7 @@ mod tests {
             macalla_engines::default_engine_id(),
             CleanupChoiceView::Off,
             None,
+            notes_model_view(None, None, None),
         );
         let openrouter = overview
             .transcription
@@ -2462,6 +2830,7 @@ mod tests {
             "apple-speech",
             CleanupChoiceView::Off,
             None,
+            notes_model_view(None, None, None),
         );
         assert_eq!(overview.preview_engine_id, "apple-speech");
     }
@@ -2481,7 +2850,7 @@ mod tests {
             enhancement: None,
             enhancement_issue: None,
             transcription_reason: Some(
-                "OpenAI has no key saved, so dictation is using Apple Speech on this Mac. Add \
+                "OpenAI has no key saved, so dictation is using Apple Speech on this computer. Add \
                  the key again under Providers on the Models page, or choose another provider."
                     .to_string(),
             ),
@@ -2494,6 +2863,7 @@ mod tests {
             macalla_engines::default_engine_id(),
             CleanupChoiceView::Off,
             Some(status.clone()),
+            notes_model_view(None, None, None),
         );
         assert_eq!(overview.in_use, Some(status));
     }
@@ -3178,6 +3548,55 @@ mod tests {
     }
 
     #[test]
+    fn the_speaker_separation_model_is_credited_with_its_licence() {
+        let about = about_summary();
+        let model = macalla_engines::models::NEMOTRON_DIARIZATION;
+        let credit = about
+            .attributions
+            .iter()
+            .find(|a| a.name == model.name)
+            .expect("Nemotron 3 Diarization is credited");
+        assert_eq!(credit.licence, "OpenMDW-1.1");
+        assert!(credit.notice.contains("NVIDIA"), "{credit:?}");
+        assert_eq!(
+            about
+                .attributions
+                .iter()
+                .filter(|a| a.name == model.name)
+                .count(),
+            1,
+            "credited once"
+        );
+    }
+
+    #[test]
+    fn the_models_page_offers_speaker_separation_as_a_download_and_not_an_engine() {
+        let store = MemoryStore::new();
+        let overview = overview_with(&store, None);
+        let model = macalla_engines::models::NEMOTRON_DIARIZATION;
+        let card = &overview.speaker_separation;
+        assert_eq!(card.model, model.id);
+        assert_eq!(card.name, model.name);
+        assert_eq!(
+            card.heading,
+            crate::engine_words::SPEAKER_SEPARATION_HEADING
+        );
+        // The words follow the build; each case has its own test.
+        let worded = speaker_separation_view(macalla_session::live_meeting::HEARS_CALL_AUDIO);
+        assert_eq!(card.about, worded.about);
+        assert_eq!(card.needed, worded.needed);
+        assert_eq!(card.size, "A 108 MB download.");
+        assert!(
+            overview
+                .transcription
+                .iter()
+                .all(|t| t.model.as_deref() != Some(model.id)),
+            "offered as an engine: {:?}",
+            overview.transcription
+        );
+    }
+
+    #[test]
     fn every_engine_with_a_licence_obligation_is_credited() {
         // Parakeet's CC-BY-4.0 requires attribution once it ships. The screen
         // must carry it whether or not this build compiled the engine in, so
@@ -3264,7 +3683,7 @@ mod tests {
     /// had downloaded. It must wait for the engine step as well.
     #[test]
     fn try_it_waits_for_the_engine_step() {
-        let source = include_str!("../../src/App.tsx");
+        let source = include_str!("../../src/pages/DictationPage.tsx");
         let row = source
             .find("<ul className=\"steps steps-try\">")
             .expect("the Try it row");
@@ -3368,12 +3787,339 @@ mod tests {
                 macalla_engines::default_engine_id(),
                 history.cleanup_choice().into(),
                 None,
+                notes_model_view(None, None, None),
             )
             .cleanup_chosen,
             CleanupChoiceView::Server {
                 address: "http://localhost:11434".to_string(),
                 model: "granite4.1:3b".to_string(),
             }
+        );
+    }
+
+    // ------------------------------------------------------------ notes model
+
+    fn notes_choice(address: &str, model: &str) -> NotesChoiceView {
+        NotesChoiceView {
+            address: address.to_string(),
+            model: model.to_string(),
+        }
+    }
+
+    const QWEN: &str = "hf.co/unsloth/Qwen3.5-4B-GGUF:Qwen3.5-4B-Q4_K_M.gguf";
+    /// What a server lists Qwen under when someone pulled the older tag.
+    const QWEN_OLD: &str = "hf.co/unsloth/Qwen3.5-4B-GGUF:Q4_K_M";
+    const E4B: &str = "hf.co/google/gemma-4-E4B-it-qat-q4_0-gguf:latest";
+    const E2B: &str = "hf.co/google/gemma-4-E2B-it-qat-q4_0-gguf:latest";
+
+    /// Each row's `needs_more_memory_here`, in the card's order.
+    fn needs_more_here(view: &NotesModelView) -> Vec<bool> {
+        view.models
+            .iter()
+            .map(|m| m.needs_more_memory_here)
+            .collect()
+    }
+
+    /// A resolver for tests that must never look a name up.
+    fn no_lookup(host: &str) -> Option<Vec<std::net::IpAddr>> {
+        panic!("{host} was looked up")
+    }
+
+    #[test]
+    fn on_an_8_gb_mac_a_server_here_refuses_e4b_and_qwen_in_the_cards_words_and_keeps_e2b() {
+        let history = crate::history::HistoryHandle::in_memory_for_test();
+        let small = Some(8u64 << 30);
+        for model in [E4B, QWEN] {
+            let error = notes_model_choose_with(
+                &history,
+                Some(&notes_choice("http://localhost:11434", model)),
+                small,
+                &no_lookup,
+            )
+            .unwrap_err();
+            assert_eq!(error.to_string(), crate::notes_words::NEEDS_MEMORY);
+            // A name that resolves only to this machine is this machine.
+            let error = notes_model_choose_with(
+                &history,
+                Some(&notes_choice("http://ollama.lan:11434", model)),
+                small,
+                &|_| Some(vec!["127.0.0.1".parse().unwrap()]),
+            )
+            .unwrap_err();
+            assert_eq!(error.to_string(), crate::notes_words::NEEDS_MEMORY);
+        }
+        assert_eq!(history.notes_model_choice(), None);
+        // The smaller Gemma is kept on this Mac's own server.
+        notes_model_choose_with(
+            &history,
+            Some(&notes_choice("http://localhost:11434", E2B)),
+            small,
+            &no_lookup,
+        )
+        .unwrap();
+        assert_eq!(
+            history.notes_model_choice().map(|c| c.model),
+            Some(E2B.to_string())
+        );
+        // Unknown memory allows the larger ones, as before.
+        notes_model_choose_with(
+            &history,
+            Some(&notes_choice("http://localhost:11434", QWEN)),
+            None,
+            &no_lookup,
+        )
+        .unwrap();
+        assert_eq!(
+            history.notes_model_choice().map(|c| c.model),
+            Some(QWEN.to_string())
+        );
+    }
+
+    #[test]
+    fn on_an_8_gb_mac_a_remote_server_is_checked_listed_and_kept() {
+        // The card is shown, with all three rows; only E2B fits this Mac's
+        // own server.
+        let view = notes_model_view(Some(8 << 30), None, None);
+        assert_eq!(view.models.len(), 3);
+        assert_eq!(needs_more_here(&view), [true, true, false]);
+        assert_eq!(view.words.needs_memory, crate::notes_words::NEEDS_MEMORY);
+        // Check lists what a server has whatever this Mac's memory: the
+        // listing never asks. The fake has to be on loopback, so this part
+        // shows the list, and the choice below shows the place.
+        let address = respond_once(
+            "200 OK",
+            serde_json::json!({"object": "list", "data": [
+                {"id": QWEN, "object": "model", "created": 1, "owned_by": "library"},
+            ]})
+            .to_string(),
+        );
+        let listed = server_models_with(&address).unwrap();
+        assert!(listed.models.iter().any(|m| m.id == QWEN));
+        // Every listed model on a server elsewhere is kept on this 8 GB Mac,
+        // by name or by address.
+        let history = crate::history::HistoryHandle::in_memory_for_test();
+        for model in [E4B, QWEN, E2B] {
+            for (remote, resolve) in [
+                (
+                    "http://ollama.lan:11434",
+                    &(|_: &str| Some(vec!["192.0.2.10".parse().unwrap()]))
+                        as &dyn Fn(&str) -> Option<Vec<std::net::IpAddr>>,
+                ),
+                ("http://unknown.lan:11434", &|_: &str| None),
+                ("http://192.0.2.10:11434", &no_lookup),
+            ] {
+                notes_model_choose_with(
+                    &history,
+                    Some(&notes_choice(remote, model)),
+                    Some(8 << 30),
+                    resolve,
+                )
+                .unwrap();
+                assert_eq!(
+                    history.notes_model_choice(),
+                    Some(crate::history::NotesModelChoice {
+                        address: remote.to_string(),
+                        model: model.to_string(),
+                    })
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn choosing_a_notes_model_keeps_it_and_clearing_goes_back_to_cleanup() {
+        let history = crate::history::HistoryHandle::in_memory_for_test();
+        notes_model_choose_with(
+            &history,
+            Some(&notes_choice(" http://localhost:11434 ", QWEN)),
+            Some(32 << 30),
+            &no_lookup,
+        )
+        .unwrap();
+        assert_eq!(
+            history.notes_model_choice(),
+            Some(crate::history::NotesModelChoice {
+                address: "http://localhost:11434".to_string(),
+                model: QWEN.to_string(),
+            })
+        );
+        assert_eq!(history.cleanup_choice(), crate::history::CleanupChoice::Off);
+        notes_model_choose_with(&history, None, Some(8 << 30), &no_lookup).unwrap();
+        assert_eq!(history.notes_model_choice(), None);
+    }
+
+    #[test]
+    fn a_notes_model_that_is_not_offered_or_has_no_address_is_refused_in_words() {
+        let history = crate::history::HistoryHandle::in_memory_for_test();
+        let error = notes_model_choose_with(
+            &history,
+            Some(&notes_choice("http://localhost:11434", "gemma4:e4b")),
+            Some(32 << 30),
+            &no_lookup,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            crate::notes_words::not_offered("gemma4:e4b")
+        );
+        let error =
+            notes_model_choose_with(&history, Some(&notes_choice("", QWEN)), None, &no_lookup)
+                .unwrap_err();
+        assert_eq!(error.to_string(), crate::notes_words::NO_ADDRESS);
+        assert_eq!(history.notes_model_choice(), None);
+    }
+
+    #[test]
+    fn the_notes_card_lists_the_three_models_with_their_pull_commands() {
+        let view = notes_model_view(Some(16 << 30), None, None);
+        assert_eq!(needs_more_here(&view), [false, false, false]);
+        let commands: Vec<&str> = view.models.iter().map(|m| m.command.as_str()).collect();
+        assert_eq!(
+            commands,
+            [
+                "ollama pull hf.co/google/gemma-4-E4B-it-qat-q4_0-gguf:latest",
+                "ollama pull hf.co/unsloth/Qwen3.5-4B-GGUF:Qwen3.5-4B-Q4_K_M.gguf",
+                "ollama pull hf.co/google/gemma-4-E2B-it-qat-q4_0-gguf:latest",
+            ]
+        );
+        assert_eq!(
+            view.models[0].detail,
+            crate::notes_words::detail("6.15", "Apache-2.0")
+        );
+        assert_eq!(
+            view.models[1].detail,
+            crate::notes_words::detail("3.41", "Apache-2.0")
+        );
+        assert_eq!(view.chosen, None);
+        assert_eq!(view.chosen_line, None);
+        assert_eq!(view.address, "");
+    }
+
+    #[test]
+    fn a_row_carries_every_name_a_server_may_list_it_under() {
+        let view = notes_model_view(Some(16 << 30), None, None);
+        let names: Vec<Vec<&str>> = view
+            .models
+            .iter()
+            .map(|m| m.listed_as.iter().map(String::as_str).collect())
+            .collect();
+        assert_eq!(
+            names,
+            [vec![E4B], vec![QWEN, QWEN_OLD], vec![E2B]],
+            "tag first, then aliases"
+        );
+    }
+
+    #[test]
+    fn a_model_listed_under_an_alias_is_chosen_and_kept_under_that_name() {
+        let history = crate::history::HistoryHandle::in_memory_for_test();
+        notes_model_choose_with(
+            &history,
+            Some(&notes_choice("http://ollama.lan:11434", QWEN_OLD)),
+            Some(8 << 30),
+            &|_: &str| Some(vec!["192.0.2.10".parse().unwrap()]),
+        )
+        .unwrap();
+        // The server answers only to the name it lists, so that is stored.
+        assert_eq!(
+            history.notes_model_choice(),
+            Some(crate::history::NotesModelChoice {
+                address: "http://ollama.lan:11434".to_string(),
+                model: QWEN_OLD.to_string(),
+            })
+        );
+        // On this 8 GB Mac's own server the alias is the same big model.
+        let error = notes_model_choose_with(
+            &history,
+            Some(&notes_choice("http://localhost:11434", QWEN_OLD)),
+            Some(8 << 30),
+            &no_lookup,
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), crate::notes_words::NEEDS_MEMORY);
+    }
+
+    #[test]
+    fn copying_by_any_listed_name_gives_the_canonical_pull_command() {
+        for name in [QWEN, QWEN_OLD] {
+            assert_eq!(
+                notes_pull_text(name).unwrap(),
+                format!("ollama pull {QWEN}")
+            );
+        }
+    }
+
+    #[test]
+    fn the_notes_card_names_a_model_chosen_under_an_alias() {
+        let chosen = crate::history::NotesModelChoice {
+            address: "http://ollama.lan:11434".to_string(),
+            model: QWEN_OLD.to_string(),
+        };
+        let view = notes_model_view(None, Some(chosen), None);
+        assert_eq!(
+            view.chosen_line.as_deref(),
+            Some(crate::notes_words::chosen("Qwen 3.5 4B", "http://ollama.lan:11434").as_str())
+        );
+    }
+
+    #[test]
+    fn the_notes_card_marks_e4b_and_qwen_only_when_this_mac_is_known_below_16_gb() {
+        let marks = |memory| needs_more_here(&notes_model_view(memory, None, None));
+        assert_eq!(marks(Some(8 << 30)), [true, true, false]);
+        assert_eq!(marks(Some((16 << 30) - 1)), [true, true, false]);
+        assert_eq!(marks(Some(16 << 30)), [false, false, false]);
+        assert_eq!(marks(None), [false, false, false]);
+    }
+
+    #[test]
+    fn the_notes_card_names_the_chosen_model_and_starts_from_its_address() {
+        let chosen = crate::history::NotesModelChoice {
+            address: "http://192.0.2.10:11434".to_string(),
+            model: QWEN.to_string(),
+        };
+        let view = notes_model_view(Some(32 << 30), Some(chosen), Some("http://localhost:11434"));
+        assert_eq!(
+            view.chosen,
+            Some(notes_choice("http://192.0.2.10:11434", QWEN))
+        );
+        assert_eq!(
+            view.chosen_line.as_deref(),
+            Some(crate::notes_words::chosen("Qwen 3.5 4B", "http://192.0.2.10:11434").as_str())
+        );
+        assert_eq!(view.address, "http://192.0.2.10:11434");
+        // With nothing chosen, the cleanup server's address is the start.
+        let view = notes_model_view(Some(32 << 30), None, Some("http://localhost:11434"));
+        assert_eq!(view.address, "http://localhost:11434");
+    }
+
+    #[test]
+    fn the_notes_card_marks_a_chosen_server_that_is_not_this_machine_as_remote() {
+        let at = |address: &str| {
+            notes_model_view(
+                Some(32 << 30),
+                Some(crate::history::NotesModelChoice {
+                    address: address.to_string(),
+                    model: QWEN.to_string(),
+                }),
+                None,
+            )
+            .remote
+        };
+        assert!(!at("http://localhost:11434"));
+        assert!(!at("http://127.0.0.1:11434"));
+        assert!(at("http://192.0.2.10:11434"));
+        assert!(!notes_model_view(Some(32 << 30), None, None).remote);
+    }
+
+    #[test]
+    fn only_an_offered_notes_model_is_copied_as_its_pull_command() {
+        assert_eq!(
+            notes_pull_text(QWEN).unwrap(),
+            format!("ollama pull {QWEN}")
+        );
+        assert_eq!(
+            notes_pull_text("gemma4:e4b").unwrap_err().to_string(),
+            crate::notes_words::not_offered("gemma4:e4b")
         );
     }
 
@@ -3519,6 +4265,37 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn a_saved_cleanup_choice_is_warmed_and_a_refused_one_is_not() {
+        let history = crate::history::HistoryHandle::in_memory_for_test();
+        let (sent, warmed) = (std::cell::Cell::new(0), std::cell::Cell::new(0));
+        cleanup_choose_then(
+            &history,
+            &pool_view(&[("openai", "gpt-test")]),
+            true,
+            |_| sent.set(sent.get() + 1),
+            || {
+                assert_eq!(sent.get(), 1, "warmed after the choice is stored and sent");
+                warmed.set(warmed.get() + 1)
+            },
+        )
+        .unwrap();
+        assert_eq!(warmed.get(), 1);
+
+        let refused = CleanupChoiceView::Server {
+            address: " ".into(),
+            model: "m".into(),
+        };
+        assert!(cleanup_choose_then(
+            &history,
+            &refused,
+            true,
+            |_| panic!("a refused choice sends nothing"),
+            || panic!("a refused choice is not warmed"),
+        )
+        .is_err());
     }
 
     #[test]

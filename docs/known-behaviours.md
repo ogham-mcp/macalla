@@ -155,30 +155,13 @@ the app that started the program. For a command run in a terminal, that is
 the terminal, and a terminal is not set up to ask for that permission, so
 macOS gives it silence. The command says it records your microphone only.
 
-**What to do.** Record calls from the **Files** page of the desktop app, which
+**What to do.** Record calls with **Start meeting** in the desktop app, which
 asks for the permission itself.
 
 **What we saw.** On a Mac mini (Apple M1), macOS 27.0, on 21 September 2026: a
 program run from a terminal received the sound the Mac was playing as silence,
 and macOS's own log showed it refusing the terminal, which had not asked for
 the permission.
-
-## Quitting while a live meeting records can end in a crash report
-
-**What you notice.** You quit Macalla during a live meeting. The next time it
-opens, the meeting is offered back on the Files page as expected, but macOS
-may also have shown a report that Macalla quit unexpectedly. We have not seen
-this happen: it is worked out from the code.
-
-**Why it happens.** When you quit, Macalla waits a few seconds for the meeting
-to finish hearing its last piece, and saves what was heard before it closes.
-If that piece is still being heard when the time is up, the speech engine can
-still be running as Macalla closes, and that can end in the crash report. What
-was heard is already saved by then.
-
-**What to do.** Stop the meeting before you quit. Then nothing is still being
-heard when Macalla closes. If you do see the report, the meeting is still
-offered back the next time Macalla opens.
 
 ## Dictating while several files are being heard can be slower
 
@@ -217,7 +200,7 @@ not take hints from your dictionary.
 **Why it happens.** The dictionary fixes a name only when it has seen that
 spelling before, so some get through.
 
-**What to do.** Parakeet, chosen on the Engine card, hears technical names more
+**What to do.** Parakeet, chosen on the Models page, hears technical names more
 consistently. You can also add a mishearing to the name on the Dictionary page
 whenever you see one.
 
@@ -258,3 +241,164 @@ so its Ctrl+V does not reach that window.
 
 **What to do.** Your dictation is in History: copy it from there. Or open
 the program without "Run as administrator" when you want to dictate into it.
+
+## The graphics card helps some speech models and not others (Windows)
+
+**What you notice.** With **Use the graphics card** on, Parakeet is faster and
+Cohere Transcribe 2 Nano is not. Macalla takes a moment longer to be ready
+after it starts, because it runs the speech model once on the card first.
+
+**Why it happens.** The card's first run of a model is slow while it gets
+ready, so Macalla does that run as it starts rather than on your first
+dictation. Why Cohere Transcribe 2 Nano gains nothing has not been
+established.
+
+**What to do.** The setting is off by default. Turn it on for Parakeet. With
+Cohere Transcribe 2 Nano, leave it off. It takes effect after a restart. If
+Macalla closes while a model is starting on the card, or closes unexpectedly
+twice in a row while using it, it turns the card off by itself at the next
+start and says so on the Models page.
+
+**What we measured.** On Windows 10 Pro (AMD Ryzen 5 1600, AMD Radeon RX 590),
+on 28 December 2026, with a handful of dictations. After the first dictation,
+Parakeet was about 2 times faster on the card than on the processor. Cohere
+Transcribe 2 Nano was no faster. The figures are in [benchmarks](benchmarks.md).
+
+## On Windows, a live meeting hears only your microphone
+
+**What you notice.** The other people on a call are not in the transcript,
+unless your microphone picks them up from the speakers. The transcript names no
+speakers.
+
+**Why it happens.** Macalla can hear what Windows plays, but that stays off
+until it has been checked on a real call. The speaker separation model tells
+apart the voices on the other side of a call, so on Windows it labels only
+recordings you open on the **Files** page.
+
+**What to do.** Nothing can be done in Macalla yet. On speakers rather than
+headphones, your microphone may pick up some of the other side. Those lines name
+no speaker either.
+
+## Speaker labels may not appear live
+
+**What you notice.** In a live meeting on a Mac, the other side shows as
+**Others**, or the labels stop part way.
+
+**Why it happens.** Macalla times the speaker model on your computer. If it
+cannot keep up, there are no live labels. If it falls behind during a meeting,
+it stops labelling for the rest of it. Once the meeting has ended and Macalla
+hears it again, it can still be labelled. A recording opened on the Files page
+is labelled after it is heard.
+
+**What to do.** Nothing needs doing. You can also set a line's speaker by hand
+with **Change speaker**.
+
+**What we measured.** Macalla times itself with a three-second clip, which reads
+lower than a long meeting. On that clip an Apple M1 took 0.026 to 0.028 seconds
+of work for each second of sound, and an AMD Ryzen 5 1600 took 0.125. The limit
+for live labels is 0.06.
+
+## Meeting search misses accents, some capital letters, and unnamed speakers, and a day filter can be an hour out
+
+**What you notice.** On the Meetings page, searching for `elodie` does not find
+"Élodie", and searching for `strasse` does not find "Straße". `speaker:`
+cannot find a voice you have not named ("Speaker 2" is a label, not a name). And `before:` or `after:` can put a meeting on the wrong side of a day
+when it started within about an hour of midnight.
+
+**Why it happens.** Search lower-cases both sides before comparing, which
+treats "ÉLODIE" and "élodie" as the same, but it does not fold accents or
+special capitals together. An unnamed voice has only a number, and the app
+words that number as "Speaker 2" when it draws the page, so the name is not
+stored for search to read. The day filters turn each meeting's start time into
+a date using your time zone at the moment you search, not the one you were in
+when the meeting happened; a meeting recorded under a different offset, across
+a daylight saving change or while travelling, can land on the neighbouring day.
+
+**What to do.** Type the name as it is written, accents included, or search for
+a part of it that has none. Give a voice a name on the meeting's page and
+`speaker:` will find it. For a meeting near midnight, widen the date by a day.
+
+## A corrected owner can be replaced, and keeps the name it was given
+
+**What you notice.** You change who will do an action item on a meeting's
+Summary, then press Summarise again, and the item goes back to the owner the
+summary gives it, or to no owner. Or you rename a speaker after choosing them
+as an owner, and the action item still shows their old name.
+
+**Why it happens.** A new summary is written from the transcript again and
+replaces the old one whole, owners included, so a change made by hand to the
+old one does not carry over. An owner is kept as the name you chose at the
+time, not as a link to the speaker, so renaming the speaker later does not
+change it.
+
+**What to do.** Correct owners after the summary you mean to keep, not before
+summarising again. After renaming a speaker, choose them again as the owner;
+the old name stays in the list until you do.
+
+## A meeting folder is only a name on its meetings
+
+**What you notice.** A folder you made is gone from the sidebar after you move
+its last meeting out, or delete it. Typing a folder name that differs from an
+existing one only in capital letters or in spacing puts the meeting in the
+existing folder.
+
+**Why it happens.** A folder is not stored on its own: it is the name each
+meeting carries, so there is nothing to keep once no meeting carries it. Two
+spellings of one name would show as two folders and `folder:` would find both
+together, so Macalla joins them as you type.
+
+**What to do.** Move a meeting into a new folder name to make the folder again.
+There is no empty folder to prepare ahead of time, and a folder cannot be
+renamed as a whole yet: move its meetings one by one.
+
+## A deleted meeting waits in the Trash for 30 days
+
+**What you notice.** Deleting a meeting moves it to the Trash, listed at the foot
+of the Meetings group in the sidebar once it holds something. Each meeting there
+shows how many days it has left. After 30 days it is erased for good, and
+choosing **Empty Trash** or **Delete now** erases it at once, with no way back.
+
+**Why it happens.** Macalla keeps a deleted meeting whole for 30 days so a slip
+can be undone, and checks for meetings past that when it starts, about once an
+hour while it runs, and whenever you open the Trash. A meeting is erased on the
+first check after its 30 days are up. A meeting in
+the Trash is not searched or listed, and cannot be opened until you restore it.
+
+**What to do.** Press **Restore** to bring a meeting back. A Markdown copy of a
+meeting, if one has been saved to a folder, is not removed when the meeting is
+deleted or erased: delete that file yourself.
+
+## The Markdown copy of a meeting is only a copy
+
+With "Save meetings as Markdown" on, Macalla writes each meeting to a file in the
+folder you chose. The meeting in Macalla's library is the original. Deleting a
+meeting leaves its file where it is, edits you make to the body of a file are
+replaced the next time that meeting is saved, and properties you add to a
+file's frontmatter are kept. A file's name is made when it is first written, from
+the date and the title then, and is never changed: rename or move it as you
+like, because Macalla finds it again by the `macalla-id` property at the top of
+the file. If you take that line out, the next save writes a new file. Each library also writes its own
+`macalla-library` line, so a file from another library (a second computer
+sharing the folder, or this one after a reset) is never written to, even when
+its `macalla-id` is the same number. A file
+that has the id but whose properties Macalla cannot read is left alone, and the
+card says so.
+
+**Why it happens.** The copy is a one-way export, and a file you may have
+edited is never removed or renamed behind your back. A save is written a couple
+of seconds after the change that caused it, so a burst of edits makes one write.
+Saves go through one background thread, so a folder on a slow or stalled drive
+holds up the copy and nothing else. Quitting waits for it for about two seconds
+at most; anything not written by then, and any save that failed (the folder was
+gone, the drive unplugged, another program had the file open), is kept and tried
+again, after a minute or at the next launch, without waiting for another change.
+Each save makes a new copy of the file and puts it in place of the old one, so
+the file's creation date is reset by every save (its name, its properties you
+added and its permissions stay), and Finder tags and colour labels set on
+the file are dropped by a save.
+
+**What to do.** Keep the notes you write yourself in My notes, or in properties
+and files of your own, and treat the file's body as read-only. The copy is off
+until you choose a folder, because Documents often syncs (iCloud Drive's Desktop
+and Documents, OneDrive) and a file written there leaves this Mac; the card names
+a folder it can tell is synced. To remove a meeting's file, delete it yourself.

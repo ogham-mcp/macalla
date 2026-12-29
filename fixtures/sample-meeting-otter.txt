@@ -1,0 +1,14 @@
+Aoife Byrne  00:00
+Thanks for joining. Today we need to agree the release date for the parser.
+
+Brian Walsh  00:07
+The parser passes every test now. I think we can ship it on the twentieth of October.
+
+Aoife Byrne  00:21
+Good. Then we release the parser on the twentieth, and we keep the old one for a month.
+
+Ciara Doyle  01:05
+I will write the release notes and send them round on Monday.
+
+Brian Walsh  1:12:30
+One more thing: the installer needs a new icon before we ship.

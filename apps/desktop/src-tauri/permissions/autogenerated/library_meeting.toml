@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-library-meeting"
+description = "Enables the library_meeting command without any pre-configured scope."
+commands.allow = ["library_meeting"]
+
+[[permission]]
+identifier = "deny-library-meeting"
+description = "Denies the library_meeting command without any pre-configured scope."
+commands.deny = ["library_meeting"]

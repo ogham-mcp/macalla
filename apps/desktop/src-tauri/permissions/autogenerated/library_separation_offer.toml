@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-library-separation-offer"
+description = "Enables the library_separation_offer command without any pre-configured scope."
+commands.allow = ["library_separation_offer"]
+
+[[permission]]
+identifier = "deny-library-separation-offer"
+description = "Denies the library_separation_offer command without any pre-configured scope."
+commands.deny = ["library_separation_offer"]

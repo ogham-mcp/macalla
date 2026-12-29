@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-notes-model-copy"
+description = "Enables the notes_model_copy command without any pre-configured scope."
+commands.allow = ["notes_model_copy"]
+
+[[permission]]
+identifier = "deny-notes-model-copy"
+description = "Denies the notes_model_copy command without any pre-configured scope."
+commands.deny = ["notes_model_copy"]

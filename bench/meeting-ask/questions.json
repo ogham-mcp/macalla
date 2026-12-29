@@ -1,0 +1,22 @@
+[
+  {"id": "long-release-date", "fixture": "../../fixtures/long-meeting.vtt", "question": "When will the macOS and Linux release ship?", "expect_any": ["twentieth of October"]},
+  {"id": "long-windows", "fixture": "../../fixtures/long-meeting.vtt", "question": "What happens to the Windows build?", "expect_any": ["part of this release", "Windows in November", "look at Windows again"]},
+  {"id": "long-old-parser", "fixture": "../../fixtures/long-meeting.vtt", "question": "How long is the old parser kept?", "expect_any": ["for one month"]},
+  {"id": "long-support-queue", "fixture": "../../fixtures/long-meeting.vtt", "question": "Who covers the support queue while Cian is away?", "expect_any": ["queue in the mornings", "take the afternoons for"]},
+  {"id": "long-download-page", "fixture": "../../fixtures/long-meeting.vtt", "question": "Who will get the download page changed?", "expect_any": ["ask Niamh today", "Niamh changed it"]},
+  {"id": "long-none-marketing", "fixture": "../../fixtures/long-meeting.vtt", "question": "What is the budget for the marketing campaign?", "expect_none": true},
+  {"id": "standup-niamh-blocker", "fixture": "fixtures/standup.vtt", "question": "What is blocking Niamh?", "expect_any": ["a test inbox", "the staging credentials"]},
+  {"id": "standup-size-limit", "fixture": "fixtures/standup.vtt", "question": "What file size limit should the import assume for now?", "expect_any": ["assume fifty", "settled on fifty megabytes"]},
+  {"id": "standup-none-offsite", "fixture": "fixtures/standup.vtt", "question": "When is the next company offsite?", "expect_none": true},
+  {"id": "team-bounces", "fixture": "fixtures/team-meeting.vtt", "question": "Why do welcome emails bounce?", "expect_any": ["sender record is misconfigured", "one big mail provider"]},
+  {"id": "team-call-moves", "fixture": "fixtures/team-meeting.vtt", "question": "When does the weekly customer call move to?", "expect_any": ["Tuesday at ten"]},
+  {"id": "team-tell-customers", "fixture": "fixtures/team-meeting.vtt", "question": "Who will tell the customers about the change?", "expect_any": ["draft a short notice", "Sorcha drafts the notice"]},
+  {"id": "team-none-hardware", "fixture": "fixtures/team-meeting.vtt", "question": "How much did the new server hardware cost?", "expect_none": true},
+  {"id": "decision-chosen", "fixture": "fixtures/decision.vtt", "question": "Which option for offline mode was chosen, and why?", "expect_any": ["the open source library", "fits in the quarter", "licence lets us fork"]},
+  {"id": "decision-none-dark-mode", "fixture": "fixtures/decision.vtt", "question": "What did the team say about adding a dark mode?", "expect_none": true},
+  {"id": "interview-bug", "fixture": "fixtures/interview.vtt", "question": "What hard bug did Cathal track down?", "expect_any": ["a memory leak", "open database handles", "never closed its database"]},
+  {"id": "interview-next-steps", "fixture": "fixtures/interview.vtt", "question": "What are the next steps after the interview?", "expect_any": ["short coding exercise", "meet the hiring manager"]},
+  {"id": "lecture-opportunity-cost", "fixture": "fixtures/lecture.vtt", "question": "What is opportunity cost?", "expect_any": ["next best alternative"]},
+  {"id": "lecture-reading", "fixture": "fixtures/lecture.vtt", "question": "What reading is set for next week?", "expect_any": ["chapters three and four", "bread prices barely move"]},
+  {"id": "lecture-none-exam", "fixture": "fixtures/lecture.vtt", "question": "When is the final exam?", "expect_none": true}
+]

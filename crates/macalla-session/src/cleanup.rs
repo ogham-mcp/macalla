@@ -153,14 +153,16 @@ impl Provider {
         }
     }
 
+    /// The cleaned blocks, or the error beside the id of the pool member
+    /// that gave it ([`Failover::enhance`]); `None` for a single provider.
     fn enhance(
         &self,
         blocks: &[Block],
         terms: &[String],
         stop: &AtomicBool,
-    ) -> macalla_core::Result<Vec<Block>> {
+    ) -> Result<Vec<Block>, (macalla_core::Error, Option<&'static str>)> {
         match self {
-            Provider::One(enhancer) => enhancer.enhance(blocks, terms),
+            Provider::One(enhancer) => enhancer.enhance(blocks, terms).map_err(|e| (e, None)),
             Provider::Pool(pool) => pool.enhance(blocks, terms, stop),
         }
     }
@@ -774,7 +776,7 @@ impl Assembly {
             Err(e) => {
                 tracing::warn!(error = %e, "could not send the text for Enhancement; it keeps its Tier 0 form");
                 return Waited {
-                    enhancement: Some(EnhancementOutcome::Failed),
+                    enhancement: Some(EnhancementOutcome::Failed(None)),
                     ..Waited::default()
                 };
             }
@@ -827,7 +829,8 @@ impl Assembly {
                     Some(Cleaned::Unchanged) => EnhancementOutcome::Applied,
                     Some(Cleaned::Unavailable) => EnhancementOutcome::Skipped,
                     // Failed, or the thread ended without answering.
-                    Some(Cleaned::Failed) | None => EnhancementOutcome::Failed,
+                    Some(Cleaned::Failed(reason)) => EnhancementOutcome::Failed(reason),
+                    None => EnhancementOutcome::Failed(None),
                 };
                 return Waited {
                     tier1_ms,
@@ -891,8 +894,10 @@ enum Cleaned {
     Changed(Vec<Block>),
     /// It answered, and changed nothing: an answer, never a failure.
     Unchanged,
-    /// It failed or panicked, and they keep their Tier 0 form.
-    Failed,
+    /// It failed or panicked, and they keep their Tier 0 form. Why, when
+    /// the request was sorted into a reason
+    /// ([`macalla_core::Error::EnhanceRefused`]).
+    Failed(Option<crate::EnhancementRefusal>),
     /// It could not serve right now, and was not asked.
     Unavailable,
 }
@@ -914,13 +919,20 @@ struct Tally {
     answered: usize,
     failed: usize,
     unavailable: usize,
+    /// The last failure's reason, of those that had one.
+    reason: Option<crate::EnhancementRefusal>,
 }
 
 impl Tally {
     fn count(&mut self, cleaned: &Cleaned) {
         match cleaned {
             Cleaned::Changed(_) | Cleaned::Unchanged => self.answered += 1,
-            Cleaned::Failed => self.failed += 1,
+            Cleaned::Failed(reason) => {
+                self.failed += 1;
+                if reason.is_some() {
+                    self.reason = *reason;
+                }
+            }
             Cleaned::Unavailable => self.unavailable += 1,
         }
     }
@@ -935,7 +947,7 @@ impl Tally {
         } else if self.failed == 0 && self.unavailable > 0 {
             EnhancementOutcome::Skipped
         } else {
-            EnhancementOutcome::Failed
+            EnhancementOutcome::Failed(self.reason)
         }
     }
 }
@@ -1021,16 +1033,21 @@ fn ask(enhancer: &Provider, blocks: &[Block], terms: &[String], stop: &AtomicBoo
             );
             return Cleaned::Unavailable;
         }
-        Ok(Some(Err(e))) => {
+        Ok(Some(Err((e, provider)))) => {
             tracing::info!(error = %e, "cleanup failed; the text keeps its Tier 0 form");
-            return Cleaned::Failed;
+            return Cleaned::Failed(match e {
+                macalla_core::Error::EnhanceRefused { reason, .. } => {
+                    Some(crate::EnhancementRefusal { reason, provider })
+                }
+                _ => None,
+            });
         }
         Err(payload) => {
             tracing::warn!(
                 reason = %crate::panic_reason(&*payload),
                 "cleanup panicked; the text keeps its Tier 0 form"
             );
-            return Cleaned::Failed;
+            return Cleaned::Failed(None);
         }
     };
     if enhanced == blocks {

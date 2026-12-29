@@ -15,6 +15,7 @@ use crate::providers::{self, Kind};
 use crate::{Error, Result};
 use macalla_core::enhance::Enhancer;
 use macalla_core::stt::SttEngine;
+use macalla_enhancers::endpoint::LearnedStore;
 use macalla_platform::secrets::SecretStore;
 
 pub use macalla_enhancers::endpoint::Reasoning;
@@ -177,9 +178,18 @@ pub enum EnhancerChoice {
 /// needed. The only place any of the three adapters is constructed: a
 /// caller never needs `macalla-enhancers` itself to build one.
 pub fn enhancer(choice: &EnhancerChoice, keys: &dyn SecretStore) -> Result<Box<dyn Enhancer>> {
+    enhancer_in(macalla_enhancers::endpoint::global_learned(), choice, keys)
+}
+
+/// [`enhancer`], with an endpoint sharing what it learns through `store`:
+/// the process-wide one for every caller but this module's tests.
+fn enhancer_in(
+    store: &LearnedStore,
+    choice: &EnhancerChoice,
+    keys: &dyn SecretStore,
+) -> Result<Box<dyn Enhancer>> {
     use macalla_enhancers::anthropic::Anthropic;
     use macalla_enhancers::apple::{AppleIntelligence, Availability};
-    use macalla_enhancers::endpoint::Endpoint;
 
     match choice {
         EnhancerChoice::AppleIntelligence { guided } => {
@@ -197,14 +207,9 @@ pub fn enhancer(choice: &EnhancerChoice, keys: &dyn SecretStore) -> Result<Box<d
             model,
             key,
             reasoning,
-        } => {
-            let key = key.resolve(keys)?;
-            let endpoint = Endpoint::new(url, model, key);
-            Ok(Box::new(match reasoning {
-                Some(r) => endpoint.with_reasoning(*r),
-                None => endpoint,
-            }))
-        }
+        } => Ok(Box::new(cleanup_endpoint(
+            store, url, model, key, *reasoning, keys,
+        )?)),
         EnhancerChoice::Anthropic {
             model,
             key,
@@ -439,6 +444,141 @@ fn providers_own(url: &str) -> Option<&'static providers::Provider> {
     })
 }
 
+/// The endpoint cleanup sends to for an [`EnhancerChoice::Endpoint`]: the
+/// one place it is built, so a warm-up ([`warm_cleanup`]) asks in exactly
+/// the shape a dictation does.
+fn cleanup_endpoint(
+    store: &LearnedStore,
+    url: &str,
+    model: &str,
+    key: &KeySource,
+    reasoning: Option<Reasoning>,
+    keys: &dyn SecretStore,
+) -> Result<macalla_enhancers::endpoint::Endpoint> {
+    let endpoint =
+        macalla_enhancers::endpoint::Endpoint::new_in(store, url, model, key.resolve(keys)?);
+    Ok(match reasoning {
+        Some(r) => endpoint.with_reasoning(r),
+        None => endpoint,
+    })
+}
+
+/// [`cleanup_endpoint`], waiting at most
+/// [`macalla_enhancers::endpoint::WARM_LIMIT`] for each reply: the same
+/// request, for a probe nobody is waiting for.
+fn warm_endpoint(
+    store: &LearnedStore,
+    url: &str,
+    model: &str,
+    key: &KeySource,
+    reasoning: Option<Reasoning>,
+    keys: &dyn SecretStore,
+) -> Result<macalla_enhancers::endpoint::Endpoint> {
+    Ok(cleanup_endpoint(store, url, model, key, reasoning, keys)?
+        .answering_within(macalla_enhancers::endpoint::WARM_LIMIT))
+}
+
+/// What warming one cleanup model found ([`warm_cleanup`]).
+#[derive(Debug)]
+pub enum CleanupWarm {
+    /// Asked once, so what the model refuses is known before a dictation
+    /// needs it, and is saved with the rest of what endpoints have refused.
+    Learned,
+    /// Already known and not out of date: nothing was sent.
+    AlreadyKnown,
+    /// Nothing for a warm-up to learn: Apple Intelligence and Anthropic do
+    /// not step down a refusal ladder. Nothing was sent.
+    NothingToLearn,
+    /// The warm-up could not run (no key) or failed; nothing was learned.
+    Failed(Error),
+    /// Unticked, or cleanup turned off, before this member's turn came:
+    /// nothing was sent and its key was not read.
+    NoLongerChosen,
+}
+
+/// One model [`warm_cleanup`] warmed. No address and no key: only what a log
+/// line may name.
+#[derive(Debug)]
+pub struct WarmedCleanup {
+    /// The provider the model is from, as [`EnhancerChoice::provider_id`]
+    /// reads it; `None` for a person's own server or Apple Intelligence.
+    pub provider: Option<&'static str>,
+    /// The model id, empty for Apple Intelligence.
+    pub model: String,
+    pub outcome: CleanupWarm,
+}
+
+/// Learn what each model in the stored choice refuses before the person
+/// dictates with it, so their first dictation does not pay the refused round
+/// trips. `chosen` reads the stored choice: once to list the members, and
+/// again before each one, so a member unticked or a cleanup turned off while
+/// earlier members were asked is skipped ([`CleanupWarm::NoLongerChosen`]).
+/// One request per endpoint whose refusals are not known, for a
+/// fixed test sentence ([`macalla_enhancers::endpoint::WARM_TEXT`]), never
+/// anything the person said; nothing at all for [`CleanupChoice::Off`], and
+/// nothing for a model already known. Keys are read from `keys` here, as a
+/// dictation reads them; a caller never handles one.
+///
+/// Blocks for as long as the requests take, up to
+/// [`macalla_enhancers::endpoint::WARM_LIMIT`] each, so a caller runs it on a
+/// thread of its own. What is learned is in
+/// memory; the caller saves it as it saves a dictation's
+/// ([`crate::learned::save`]).
+pub fn warm_cleanup(
+    chosen: &dyn Fn() -> CleanupChoice,
+    keys: &dyn SecretStore,
+) -> Vec<WarmedCleanup> {
+    warm_cleanup_in(macalla_enhancers::endpoint::global_learned(), chosen, keys)
+}
+
+fn warm_cleanup_in(
+    store: &LearnedStore,
+    chosen: &dyn Fn() -> CleanupChoice,
+    keys: &dyn SecretStore,
+) -> Vec<WarmedCleanup> {
+    use macalla_enhancers::endpoint::Warmed;
+    cleanup_enhancers(&chosen())
+        .iter()
+        .map(|picked| {
+            // Read again before each member: one unticked, or cleanup turned
+            // off, while earlier members were asked is not sent anything and
+            // its key is not read.
+            let wanted = format!("{picked:?}");
+            let still_chosen = cleanup_enhancers(&chosen())
+                .iter()
+                .any(|now| format!("{now:?}") == wanted);
+            let outcome = match picked {
+                _ if !still_chosen => CleanupWarm::NoLongerChosen,
+                EnhancerChoice::Endpoint {
+                    url,
+                    model,
+                    key,
+                    reasoning,
+                } => match warm_endpoint(store, url, model, key, *reasoning, keys) {
+                    Ok(endpoint) => match endpoint.warm() {
+                        Warmed::Learned => CleanupWarm::Learned,
+                        Warmed::AlreadyKnown => CleanupWarm::AlreadyKnown,
+                        Warmed::Failed(error) => CleanupWarm::Failed(Error::Core(error)),
+                    },
+                    Err(error) => CleanupWarm::Failed(error),
+                },
+                EnhancerChoice::AppleIntelligence { .. } | EnhancerChoice::Anthropic { .. } => {
+                    CleanupWarm::NothingToLearn
+                }
+            };
+            WarmedCleanup {
+                provider: picked.provider_id(),
+                model: match picked {
+                    EnhancerChoice::Endpoint { model, .. }
+                    | EnhancerChoice::Anthropic { model, .. } => model.clone(),
+                    EnhancerChoice::AppleIntelligence { .. } => String::new(),
+                },
+                outcome,
+            }
+        })
+        .collect()
+}
+
 /// Like [`enhancer`], for a session that keeps its provider for its whole
 /// life. Apple Intelligence is built whatever it reports right now, with the
 /// system's reason beside it: it is a setting the person can switch on at any
@@ -464,6 +604,9 @@ pub(crate) fn session_enhancer(
 /// stays its own type, so a test can see the time limit a summary gives it.
 pub(crate) enum TextModelKind {
     Apple(macalla_enhancers::apple::AppleIntelligence),
+    /// A server: Ollama, LM Studio or an OpenAI-compatible cloud API. Kept as
+    /// itself, not boxed, so a summary can ask it for a shaped reply.
+    Server(macalla_enhancers::endpoint::Endpoint),
     Other(Box<dyn macalla_core::text_model::TextModel>),
 }
 
@@ -471,6 +614,7 @@ impl TextModelKind {
     pub(crate) fn into_box(self) -> Box<dyn macalla_core::text_model::TextModel> {
         match self {
             Self::Apple(model) => Box::new(model),
+            Self::Server(model) => Box::new(model),
             Self::Other(model) => model,
         }
     }
@@ -485,6 +629,8 @@ impl TextModelKind {
 ///   whatever it reports right now: whether it can serve is asked before each
 ///   request, through
 ///   [`TextModel::ready`](macalla_core::text_model::TextModel::ready).
+/// - A server's shaped replies are capped at
+///   [`crate::summary::SHAPED_REPLY_TOKENS`]; nothing else it is asked is.
 /// - The choice's reasoning setting is not used, because every
 ///   [`TextModel`](macalla_core::text_model::TextModel) asks for the least
 ///   reasoning, always.
@@ -501,11 +647,11 @@ pub(crate) fn text_model_for(
         )),
         EnhancerChoice::Endpoint {
             url, model, key, ..
-        } => Ok(TextModelKind::Other(Box::new(Endpoint::new(
-            url,
-            model,
-            key.resolve(keys)?,
-        )))),
+        } => Ok(TextModelKind::Server(
+            Endpoint::new(url, model, key.resolve(keys)?)
+                .answering_within(crate::summary::PART_TIME_LIMIT)
+                .capping_shaped_replies_at(crate::summary::SHAPED_REPLY_TOKENS),
+        )),
         EnhancerChoice::Anthropic { model, key, .. } => {
             let key = key.resolve(keys)?.ok_or_else(|| Error::NeedsKey {
                 provider: "anthropic".to_string(),
@@ -665,8 +811,9 @@ pub fn cloud_transcription_compiled_in() -> bool {
 /// dictionary. From `docs/benchmarks.md`: the local engines are measured in
 /// "Canary 180M Flash and Whisper, the small models", "Nemotron 3.5 ASR
 /// streaming 0.6b, against Parakeet and Apple", "Cohere Transcribe 2 on
-/// this Mac" and "Voxtral Mini 4B Realtime on transcribe.cpp 0.6.0" (its
-/// one-shot word error rates times the clip lengths); the providers are
+/// this Mac", "Voxtral Mini 4B Realtime on transcribe.cpp 0.6.0" and
+/// "Whisper large-v3-turbo, Whisper medium and Moonshine v2" (their
+/// word error rates times the clip lengths); the providers are
 /// measured in "Cloud transcription
 /// (2026-09-11)", with no dictionary sent, except Cohere's, which is
 /// Transcribe 2 from "Cohere Transcribe 2 (2026-12-07)", and Mistral's,
@@ -692,7 +839,7 @@ const MEASURED_TRANSCRIPTION: &[(&str, [u16; 3])] = &[
     ("voxtral-mini-4b-realtime", [1, 5, 12]),
     ("whisper-small.en", [0, 6, 16]),
     ("whisper-medium.en", [0, 2, 15]),
-    ("whisper-medium", [0, 4, 14]),
+    ("whisper-large-v3-turbo", [0, 2, 11]),
     ("openai", [0, 3, 8]),
     ("gemini", [0, 4, 9]),
     ("mistral", [0, 4, 14]),
@@ -1077,6 +1224,224 @@ pub fn server_models(address: &str) -> Result<Vec<ServerModelOffer>> {
         .collect())
 }
 
+/// A model offered for meeting summaries on a person's own Ollama server:
+/// one of the builds that kept their quotes on the long-meeting fixture in
+/// `docs/benchmarks.md` (2026-12-13). Macalla never pulls one; the person
+/// runs [`NotesModel::pull_command`] themselves, and the model is ready
+/// once the server lists it under exactly [`NotesModel::tag`] or one of
+/// its [`NotesModel::also_listed_as`] names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NotesModel {
+    /// The model's name, as data.
+    pub name: &'static str,
+    /// The exact name Ollama stores the build under, and pulls it by. The
+    /// build matters more than the name: Ollama's own short tags are other
+    /// builds, which dropped quotes when measured.
+    pub tag: &'static str,
+    /// Other exact names a server may list the same weights under, such as
+    /// an older tag someone pulled before [`NotesModel::tag`] changed. The
+    /// server answers only to the name it lists, so a choice keeps whichever
+    /// name the server listed. Never offered to pull.
+    pub also_listed_as: &'static [&'static str],
+    /// Its size on the server, in megabytes, as Ollama reported it.
+    pub size_mb: u32,
+    /// The weights' licence, as an SPDX id.
+    pub licence: &'static str,
+    /// The least total memory a machine needs to run this model on a server
+    /// of its own, or `None` when any machine may. A server elsewhere never
+    /// needs it.
+    pub min_memory_here: Option<u64>,
+}
+
+impl NotesModel {
+    /// The command that puts this model onto an Ollama server.
+    pub fn pull_command(&self) -> String {
+        format!("ollama pull {}", self.tag)
+    }
+
+    /// Every exact name a server may list this model under: its tag, then
+    /// [`NotesModel::also_listed_as`].
+    pub fn listed_names(&self) -> Vec<&'static str> {
+        std::iter::once(self.tag)
+            .chain(self.also_listed_as.iter().copied())
+            .collect()
+    }
+}
+
+/// The notes models, best first. Licences from each model card's own
+/// metadata, checked 2026-12-17; none is gated.
+pub const NOTES_MODELS: [NotesModel; 3] = [
+    NotesModel {
+        name: "Gemma 4 E4B",
+        tag: "hf.co/google/gemma-4-E4B-it-qat-q4_0-gguf:latest",
+        also_listed_as: &[],
+        size_mb: 6150,
+        licence: "Apache-2.0",
+        min_memory_here: Some(NOTES_MODEL_MEMORY),
+    },
+    NotesModel {
+        name: "Qwen 3.5 4B",
+        tag: "hf.co/unsloth/Qwen3.5-4B-GGUF:Qwen3.5-4B-Q4_K_M.gguf",
+        // What a fresh pull of the old tag, `:Q4_K_M`, lists: the same
+        // weights, and the only name that server answers to.
+        also_listed_as: &["hf.co/unsloth/Qwen3.5-4B-GGUF:Q4_K_M"],
+        size_mb: 3410,
+        licence: "Apache-2.0",
+        min_memory_here: Some(NOTES_MODEL_MEMORY),
+    },
+    NotesModel {
+        name: "Gemma 4 E2B",
+        tag: "hf.co/google/gemma-4-E2B-it-qat-q4_0-gguf:latest",
+        also_listed_as: &[],
+        size_mb: 4340,
+        licence: "Apache-2.0",
+        min_memory_here: None,
+    },
+];
+
+/// The notes model a server lists as exactly `id`: its tag or one of its
+/// [`NotesModel::also_listed_as`] names.
+pub fn notes_model(id: &str) -> Option<&'static NotesModel> {
+    NOTES_MODELS
+        .iter()
+        .find(|model| model.tag == id || model.also_listed_as.contains(&id))
+}
+
+/// The least total memory the larger notes models need to run on this Mac:
+/// 16 GB, as a Mac reports it (`hw.memsize`, in binary gigabytes).
+pub const NOTES_MODEL_MEMORY: u64 = 16 << 30;
+
+/// Where a notes model's server runs, as far as the memory rule cares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotesServerPlace {
+    /// On this machine, so the model shares its memory.
+    ThisMac,
+    /// Anywhere else, or not known to be here.
+    Elsewhere,
+}
+
+/// Where the server at `address` runs. A loopback address
+/// ([`is_loopback`]) is [`NotesServerPlace::ThisMac`]; any other IP literal
+/// is [`NotesServerPlace::Elsewhere`]. A name is looked up with `resolve`,
+/// and is this machine only when the lookup answers and every address it
+/// gives is loopback: a failed lookup, an empty answer or any address
+/// elsewhere is [`NotesServerPlace::Elsewhere`], so a refusal built on this
+/// fails open.
+pub fn notes_server_place(
+    address: &str,
+    resolve: &dyn Fn(&str) -> Option<Vec<std::net::IpAddr>>,
+) -> NotesServerPlace {
+    if is_loopback(address) {
+        return NotesServerPlace::ThisMac;
+    }
+    let host = loopback_host(address);
+    if host.is_empty() {
+        return NotesServerPlace::Elsewhere;
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return if is_loopback_ip(&ip) {
+            NotesServerPlace::ThisMac
+        } else {
+            NotesServerPlace::Elsewhere
+        };
+    }
+    match resolve(&host) {
+        Some(found) if !found.is_empty() && found.iter().all(is_loopback_ip) => {
+            NotesServerPlace::ThisMac
+        }
+        _ => NotesServerPlace::Elsewhere,
+    }
+}
+
+/// Whether a resolved `ip` is this machine's: `127.0.0.0/8`, `::1`, or an
+/// IPv4-mapped IPv6 address in `127.0.0.0/8`.
+fn is_loopback_ip(ip: &std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.is_loopback(),
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+    }
+}
+
+/// Whether `model`, on a server at `place`, may be used on a machine with
+/// `total_memory` bytes. A server elsewhere always may; one on this machine
+/// needs the model's [`NotesModel::min_memory_here`], if it has one. Unknown
+/// memory allows it: only a machine known to be too small is turned away.
+pub fn notes_model_fits(
+    model: &NotesModel,
+    total_memory: Option<u64>,
+    place: NotesServerPlace,
+) -> bool {
+    match (place, model.min_memory_here, total_memory) {
+        (NotesServerPlace::ThisMac, Some(needed), Some(bytes)) => bytes >= needed,
+        _ => true,
+    }
+}
+
+/// A notes model chosen for summaries: the server it is on, and the name
+/// that server lists it under (its tag or an alias).
+/// Apart from the cleanup choice, which it never changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotesChoice {
+    pub address: String,
+    pub model: String,
+}
+
+/// Why a [`NotesChoice`] cannot be kept. A reason, not a sentence: each app
+/// words it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotesChoiceProblem {
+    /// The address is empty.
+    NoAddress,
+    /// The model is not one of [`NOTES_MODELS`].
+    NotOffered,
+    /// The server is on this machine, which has less than the model's
+    /// [`NotesModel::min_memory_here`].
+    ThisMacTooSmall,
+}
+
+/// Refuse a [`NotesChoice`] before it is kept. Like
+/// [`validate_cleanup_choice`], this never asks the server: the page offers
+/// only a model the server listed for that same address. On a machine with
+/// `total_memory` bytes, a server on this machine
+/// ([`notes_server_place`], with `resolve`) is refused for a model that does
+/// not fit it ([`notes_model_fits`]); `resolve` is asked only then.
+pub fn validate_notes_choice(
+    choice: &NotesChoice,
+    total_memory: Option<u64>,
+    resolve: &dyn Fn(&str) -> Option<Vec<std::net::IpAddr>>,
+) -> std::result::Result<(), NotesChoiceProblem> {
+    if choice.address.trim().is_empty() {
+        return Err(NotesChoiceProblem::NoAddress);
+    }
+    let Some(model) = notes_model(&choice.model) else {
+        return Err(NotesChoiceProblem::NotOffered);
+    };
+    if !notes_model_fits(model, total_memory, NotesServerPlace::ThisMac)
+        && notes_server_place(&choice.address, resolve) == NotesServerPlace::ThisMac
+    {
+        return Err(NotesChoiceProblem::ThisMacTooSmall);
+    }
+    Ok(())
+}
+
+/// The [`EnhancerChoice`]s a summary tries, in order: the notes model when
+/// one is chosen, reached as a keyless server, and the cleanup choice's
+/// otherwise.
+pub fn summary_enhancers(
+    notes: Option<&NotesChoice>,
+    cleanup: &CleanupChoice,
+) -> Vec<EnhancerChoice> {
+    match notes {
+        Some(notes) => cleanup_enhancers(&CleanupChoice::Server {
+            address: notes.address.clone(),
+            model: notes.model.clone(),
+        }),
+        None => cleanup_enhancers(cleanup),
+    }
+}
+
 /// Whether `address` names this machine: `localhost` (with or without the
 /// trailing dot a fully-qualified name allows), `127.0.0.0/8`, `[::1]`, or
 /// an IPv4-mapped IPv6 loopback (`[::ffff:127.0.0.1]`), with or without a
@@ -1214,6 +1579,38 @@ mod tests {
         assert_eq!(summary.time_limit(), crate::summary::PART_TIME_LIMIT);
         assert!(
             summary.time_limit() > macalla_enhancers::apple::AppleIntelligence::new().time_limit()
+        );
+    }
+
+    #[test]
+    fn a_summary_waits_longer_for_a_server_than_cleanup_does() {
+        // A shaped summary part from a small local model took 25 to 30 s on
+        // 2026-12-13, at cleanup's limit; a summary waits as long as it does
+        // for Apple Intelligence.
+        let built = text_model_for(
+            &EnhancerChoice::Endpoint {
+                url: "http://localhost:11434".to_string(),
+                model: "granite4.1:3b".to_string(),
+                key: KeySource::None,
+                reasoning: None,
+            },
+            &MemoryStore::new(),
+        )
+        .unwrap();
+        let TextModelKind::Server(summary) = built else {
+            panic!("a server was built as another kind of model");
+        };
+
+        assert_eq!(summary.time_limit(), crate::summary::PART_TIME_LIMIT);
+        assert_eq!(
+            summary.shaped_reply_tokens(),
+            Some(crate::summary::SHAPED_REPLY_TOKENS)
+        );
+        assert_eq!(crate::summary::SHAPED_REPLY_TOKENS, 4_096);
+        assert!(
+            summary.time_limit()
+                > macalla_enhancers::endpoint::Endpoint::new("http://localhost:11434", "m", None)
+                    .time_limit()
         );
     }
 
@@ -2365,6 +2762,362 @@ mod tests {
     }
 
     #[test]
+    fn the_notes_models_are_the_three_measured_gguf_builds() {
+        let tags: Vec<&str> = NOTES_MODELS.iter().map(|m| m.tag).collect();
+        assert_eq!(
+            tags,
+            [
+                "hf.co/google/gemma-4-E4B-it-qat-q4_0-gguf:latest",
+                "hf.co/unsloth/Qwen3.5-4B-GGUF:Qwen3.5-4B-Q4_K_M.gguf",
+                "hf.co/google/gemma-4-E2B-it-qat-q4_0-gguf:latest",
+            ]
+        );
+        // Only Qwen has been listed under another name: the tag an earlier
+        // pull used.
+        let aliases: Vec<&[&str]> = NOTES_MODELS.iter().map(|m| m.also_listed_as).collect();
+        assert_eq!(
+            aliases,
+            [
+                &[][..],
+                &["hf.co/unsloth/Qwen3.5-4B-GGUF:Q4_K_M"][..],
+                &[][..]
+            ]
+        );
+        let sizes: Vec<u32> = NOTES_MODELS.iter().map(|m| m.size_mb).collect();
+        assert_eq!(sizes, [6150, 3410, 4340]);
+        assert!(NOTES_MODELS.iter().all(|m| m.licence == "Apache-2.0"));
+        // Only the smallest Gemma runs on a smaller Mac's own server.
+        let here: Vec<Option<u64>> = NOTES_MODELS.iter().map(|m| m.min_memory_here).collect();
+        assert_eq!(
+            here,
+            [Some(NOTES_MODEL_MEMORY), Some(NOTES_MODEL_MEMORY), None]
+        );
+    }
+
+    #[test]
+    fn a_notes_model_is_pulled_by_its_exact_tag() {
+        assert_eq!(
+            NOTES_MODELS[1].pull_command(),
+            "ollama pull hf.co/unsloth/Qwen3.5-4B-GGUF:Qwen3.5-4B-Q4_K_M.gguf"
+        );
+    }
+
+    #[test]
+    fn a_notes_model_is_found_only_by_its_exact_tag() {
+        assert_eq!(
+            notes_model("hf.co/google/gemma-4-E4B-it-qat-q4_0-gguf:latest").map(|m| m.name),
+            Some("Gemma 4 E4B")
+        );
+        // Ollama's own short tag is a different build, which dropped quotes.
+        assert_eq!(notes_model("gemma4:e4b"), None);
+        assert_eq!(
+            notes_model("hf.co/google/gemma-4-E4B-it-qat-q4_0-gguf"),
+            None
+        );
+        assert_eq!(notes_model("HF.CO/unsloth/Qwen3.5-4B-GGUF:Q4_K_M"), None);
+    }
+
+    #[test]
+    fn a_notes_model_is_found_by_the_tag_or_an_alias_and_still_exactly() {
+        let by_tag = notes_model("hf.co/unsloth/Qwen3.5-4B-GGUF:Qwen3.5-4B-Q4_K_M.gguf");
+        let by_alias = notes_model("hf.co/unsloth/Qwen3.5-4B-GGUF:Q4_K_M");
+        assert_eq!(by_tag.map(|m| m.name), Some("Qwen 3.5 4B"));
+        assert_eq!(by_alias, by_tag);
+        // Exact: neither a different case nor a missing tag matches.
+        assert_eq!(notes_model("hf.co/unsloth/Qwen3.5-4B-GGUF:q4_k_m"), None);
+        assert_eq!(notes_model("hf.co/unsloth/Qwen3.5-4B-GGUF"), None);
+        // The Gemmas have no alias.
+        assert_eq!(NOTES_MODELS[0].listed_names(), [NOTES_MODELS[0].tag]);
+        assert_eq!(
+            NOTES_MODELS[1].listed_names(),
+            [
+                "hf.co/unsloth/Qwen3.5-4B-GGUF:Qwen3.5-4B-Q4_K_M.gguf",
+                "hf.co/unsloth/Qwen3.5-4B-GGUF:Q4_K_M",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_choice_by_an_alias_is_accepted_and_judged_as_the_same_model() {
+        let old = "hf.co/unsloth/Qwen3.5-4B-GGUF:Q4_K_M";
+        let choice = |address: &str, model: &str| NotesChoice {
+            address: address.to_string(),
+            model: model.to_string(),
+        };
+        let small = Some(8u64 << 30);
+        assert_eq!(
+            validate_notes_choice(
+                &choice("http://ollama.lan:11434", old),
+                small,
+                &|_: &str| ips(&["192.0.2.10"])
+            ),
+            Ok(())
+        );
+        // The memory rule follows the model, not the spelling.
+        assert_eq!(
+            validate_notes_choice(&choice("http://localhost:11434", old), small, &no_lookup),
+            Err(NotesChoiceProblem::ThisMacTooSmall)
+        );
+    }
+
+    /// A resolver for tests that must never look a name up.
+    fn no_lookup(host: &str) -> Option<Vec<std::net::IpAddr>> {
+        panic!("{host} was looked up")
+    }
+
+    fn ips(list: &[&str]) -> Option<Vec<std::net::IpAddr>> {
+        Some(list.iter().map(|ip| ip.parse().unwrap()).collect())
+    }
+
+    #[test]
+    fn a_loopback_or_other_literal_address_is_placed_without_a_lookup() {
+        use NotesServerPlace::*;
+        for address in [
+            "http://localhost:11434",
+            "localhost.",
+            "http://127.0.0.1:11434",
+            "127.8.9.10",
+            "http://[::1]:11434",
+            "http://[::ffff:127.0.0.1]:11434",
+            "http://ollama.example@127.0.0.1:11434",
+            "http://[::ffff:7f00:1]:11434",
+            "http://[0:0:0:0:0:0:0:1]:11434",
+            "http://[::0001]:11434",
+        ] {
+            assert_eq!(
+                notes_server_place(address, &no_lookup),
+                ThisMac,
+                "{address}"
+            );
+        }
+        for address in [
+            "http://192.0.2.10:11434",
+            "http://0.0.0.0:11434",
+            "http://[2001:db8::1]:11434",
+            "http://[::ffff:192.0.2.10]:11434",
+            "",
+        ] {
+            assert_eq!(
+                notes_server_place(address, &no_lookup),
+                Elsewhere,
+                "{address}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_name_is_this_mac_only_when_every_address_it_resolves_to_is_loopback() {
+        use NotesServerPlace::*;
+        let place = |answer: Option<Vec<std::net::IpAddr>>| {
+            let seen = std::cell::RefCell::new(Vec::<String>::new());
+            let resolve = |host: &str| {
+                seen.borrow_mut().push(host.to_string());
+                answer.clone()
+            };
+            let place = notes_server_place("http://user@Ollama.Lan.:11434/v1", &resolve);
+            assert_eq!(*seen.borrow(), ["ollama.lan"]);
+            place
+        };
+        assert_eq!(place(ips(&["127.0.0.1"])), ThisMac);
+        assert_eq!(
+            place(ips(&["::1", "127.0.0.2", "::ffff:127.0.0.1"])),
+            ThisMac
+        );
+        // Any address elsewhere, a failed lookup or no answer fails open.
+        assert_eq!(place(ips(&["127.0.0.1", "192.0.2.10"])), Elsewhere);
+        assert_eq!(place(ips(&["0.0.0.0"])), Elsewhere);
+        assert_eq!(place(None), Elsewhere);
+        assert_eq!(place(Some(vec![])), Elsewhere);
+    }
+
+    #[test]
+    fn on_this_mac_e4b_and_qwen_need_16_gb_and_e2b_fits_any_mac() {
+        use NotesServerPlace::*;
+        let gib = 1u64 << 30;
+        let [e4b, qwen, e2b] = &NOTES_MODELS;
+        for big in [e4b, qwen] {
+            assert!(
+                notes_model_fits(big, Some(16 * gib), ThisMac),
+                "{}",
+                big.name
+            );
+            assert!(
+                notes_model_fits(big, Some(64 * gib), ThisMac),
+                "{}",
+                big.name
+            );
+            assert!(
+                !notes_model_fits(big, Some(16 * gib - 1), ThisMac),
+                "{}",
+                big.name
+            );
+            assert!(
+                !notes_model_fits(big, Some(8 * gib), ThisMac),
+                "{}",
+                big.name
+            );
+            assert!(notes_model_fits(big, None, ThisMac), "{}", big.name);
+        }
+        assert!(notes_model_fits(e2b, Some(8 * gib), ThisMac));
+        assert!(notes_model_fits(e2b, Some(0), ThisMac));
+        assert!(notes_model_fits(e2b, None, ThisMac));
+        // A server elsewhere takes any of them, on any Mac.
+        for model in &NOTES_MODELS {
+            assert!(
+                notes_model_fits(model, Some(8 * gib), Elsewhere),
+                "{}",
+                model.name
+            );
+            assert!(
+                notes_model_fits(model, Some(0), Elsewhere),
+                "{}",
+                model.name
+            );
+            assert!(notes_model_fits(model, None, Elsewhere), "{}", model.name);
+        }
+    }
+
+    #[test]
+    fn a_notes_choice_needs_an_address_and_one_of_the_offered_tags() {
+        let choice = |address: &str, model: &str| NotesChoice {
+            address: address.to_string(),
+            model: model.to_string(),
+        };
+        let tag = NOTES_MODELS[0].tag;
+        let big = Some(32u64 << 30);
+        assert_eq!(
+            validate_notes_choice(&choice("http://localhost:11434", tag), big, &no_lookup),
+            Ok(())
+        );
+        assert_eq!(
+            validate_notes_choice(&choice("  ", tag), Some(8 << 30), &no_lookup),
+            Err(NotesChoiceProblem::NoAddress)
+        );
+        assert_eq!(
+            validate_notes_choice(
+                &choice("http://ollama.lan:11434", "granite4.1:3b"),
+                Some(8 << 30),
+                &no_lookup
+            ),
+            Err(NotesChoiceProblem::NotOffered)
+        );
+    }
+
+    #[test]
+    fn on_a_small_mac_a_server_here_takes_only_e2b_and_one_elsewhere_takes_all() {
+        let choice = |address: &str, model: &NotesModel| NotesChoice {
+            address: address.to_string(),
+            model: model.tag.to_string(),
+        };
+        let [e4b, qwen, e2b] = &NOTES_MODELS;
+        let small = Some(8u64 << 30);
+        let to_loopback = |_: &str| ips(&["127.0.0.1"]);
+        let to_lan = |_: &str| ips(&["192.0.2.10"]);
+        let failing = |_: &str| None;
+        for big in [e4b, qwen] {
+            assert_eq!(
+                validate_notes_choice(&choice("http://localhost:11434", big), small, &no_lookup),
+                Err(NotesChoiceProblem::ThisMacTooSmall),
+                "{}",
+                big.name
+            );
+            assert_eq!(
+                validate_notes_choice(&choice("http://ollama.lan:11434", big), small, &to_loopback),
+                Err(NotesChoiceProblem::ThisMacTooSmall),
+                "{}",
+                big.name
+            );
+        }
+        // The smaller Gemma is kept on this Mac's own server, and no name is
+        // looked up for it.
+        assert_eq!(
+            validate_notes_choice(&choice("http://localhost:11434", e2b), small, &no_lookup),
+            Ok(())
+        );
+        assert_eq!(
+            validate_notes_choice(&choice("http://ollama.lan:11434", e2b), small, &no_lookup),
+            Ok(())
+        );
+        // Elsewhere, or not known to be here, every model is kept.
+        for model in &NOTES_MODELS {
+            for (address, resolve) in [
+                (
+                    "http://192.0.2.10:11434",
+                    &no_lookup as &dyn Fn(&str) -> Option<Vec<std::net::IpAddr>>,
+                ),
+                ("http://ollama.lan:11434", &to_lan),
+                ("http://ollama.lan:11434", &failing),
+            ] {
+                assert_eq!(
+                    validate_notes_choice(&choice(address, model), small, resolve),
+                    Ok(()),
+                    "{} at {address}",
+                    model.name
+                );
+            }
+        }
+        // With enough memory, or memory unknown, no name is looked up.
+        assert_eq!(
+            validate_notes_choice(
+                &choice("http://ollama.lan:11434", e4b),
+                Some(16 << 30),
+                &no_lookup
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            validate_notes_choice(&choice("http://localhost:11434", e4b), None, &no_lookup),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn summaries_use_the_notes_model_when_one_is_chosen_and_cleanup_otherwise() {
+        // `EnhancerChoice` has no `PartialEq` (a key source is not data to
+        // compare), so the debug form stands in: it names every field.
+        let shown = |choices: Vec<EnhancerChoice>| format!("{choices:?}");
+        let notes = NotesChoice {
+            address: "http://192.0.2.10:11434".to_string(),
+            model: NOTES_MODELS[0].tag.to_string(),
+        };
+        let cleanup = pool(&[("openai", "gpt-test")]);
+        assert_eq!(
+            shown(summary_enhancers(None, &cleanup)),
+            shown(cleanup_enhancers(&cleanup))
+        );
+        let expected = shown(vec![EnhancerChoice::Endpoint {
+            url: notes.address.clone(),
+            model: notes.model.clone(),
+            key: KeySource::None,
+            reasoning: None,
+        }]);
+        assert_eq!(shown(summary_enhancers(Some(&notes), &cleanup)), expected);
+        // With Enhancement off, a notes model still writes summaries.
+        assert_eq!(
+            shown(summary_enhancers(Some(&notes), &CleanupChoice::Off)),
+            expected
+        );
+    }
+
+    #[test]
+    fn a_notes_model_on_a_fake_server_is_recognised_by_its_listed_id() {
+        let address = respond_once(
+            "200 OK",
+            serde_json::json!({"object": "list", "data": [
+                {"id": "hf.co/unsloth/Qwen3.5-4B-GGUF:Q4_K_M", "object": "model", "created": 1, "owned_by": "library"},
+                {"id": "gemma4:e4b", "object": "model", "created": 1, "owned_by": "library"},
+            ]})
+            .to_string(),
+        );
+        let ready: Vec<&str> = server_models(&address)
+            .unwrap()
+            .iter()
+            .filter_map(|offer| notes_model(&offer.id).map(|m| m.name))
+            .collect();
+        assert_eq!(ready, ["Qwen 3.5 4B"]);
+    }
+
+    #[test]
     fn server_models_reports_an_unreachable_address_as_an_error() {
         use std::net::TcpListener;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2475,5 +3228,302 @@ mod tests {
             cleanup_enhancers(&pool(&[("elevenlabs", "scribe")])).is_empty(),
             "a provider a pool cannot hold gives no choice"
         );
+    }
+
+    // ------------------------------------------------------ warm_cleanup
+
+    /// A server that answers requests in turn, one reply each, and hands
+    /// back each request's JSON body.
+    fn serve_in_turn(
+        replies: Vec<(&'static str, String)>,
+    ) -> (String, std::thread::JoinHandle<Vec<serde_json::Value>>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            replies
+                .into_iter()
+                .map(|(status, body)| {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut length = 0;
+                    loop {
+                        let mut line = String::new();
+                        reader.read_line(&mut line).unwrap();
+                        if line.trim().is_empty() {
+                            break;
+                        }
+                        if let Some(value) =
+                            line.to_ascii_lowercase().strip_prefix("content-length:")
+                        {
+                            length = value.trim().parse().unwrap();
+                        }
+                    }
+                    let mut sent = vec![0; length];
+                    reader.read_exact(&mut sent).unwrap();
+                    write!(
+                        stream,
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\
+                         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .unwrap();
+                    serde_json::from_slice(&sent).unwrap()
+                })
+                .collect()
+        });
+        (address, server)
+    }
+
+    fn mistral_refusal(message: &str) -> String {
+        serde_json::json!({
+            "object": "error",
+            "message": message,
+            "type": "invalid_request_invalid_args",
+            "param": null,
+            "code": "3051",
+            "raw_status_code": 400
+        })
+        .to_string()
+    }
+
+    fn chat_reply(text: &str) -> String {
+        serde_json::json!({"choices": [{"message": {"role": "assistant", "content": text}}]})
+            .to_string()
+    }
+
+    fn server_choice(address: &str, model: &str) -> CleanupChoice {
+        CleanupChoice::Server {
+            address: address.to_string(),
+            model: model.to_string(),
+        }
+    }
+
+    #[test]
+    fn warming_a_server_learns_its_refusals_so_the_first_cleanup_sends_one_request() {
+        use macalla_core::block::Block;
+        let store = LearnedStore::default();
+        let (address, server) = serve_in_turn(vec![
+            (
+                "400 Bad Request",
+                mistral_refusal(
+                    "reasoning_effort 'none' is not supported for this model; \
+                     supported values: ['low', 'high', 'max']",
+                ),
+            ),
+            (
+                "400 Bad Request",
+                mistral_refusal(
+                    "temperature is controlled by reasoning_effort for this model; \
+                     omit it or use 1.0.",
+                ),
+            ),
+            ("200 OK", chat_reply("This is a test.")),
+            ("200 OK", chat_reply("Ship it.")),
+        ]);
+        let choice = server_choice(&address, "mistral-5-nano");
+        let warmed = warm_cleanup_in(&store, &|| choice.clone(), &MemoryStore::new());
+        assert_eq!(warmed.len(), 1, "{warmed:?}");
+        assert_eq!(warmed[0].model, "mistral-5-nano");
+        assert!(
+            matches!(warmed[0].outcome, CleanupWarm::Learned),
+            "{warmed:?}"
+        );
+
+        // A dictation builds its cleanup the same way and asks once.
+        let [picked] = &cleanup_enhancers(&choice)[..] else {
+            panic!("one choice for a server");
+        };
+        let cleanup = enhancer_in(&store, picked, &MemoryStore::new()).unwrap();
+        let block = |text: &str| {
+            vec![Block::Paragraph {
+                text: text.to_string(),
+            }]
+        };
+        assert_eq!(
+            cleanup.enhance(&block("ship it"), &[]).unwrap(),
+            block("Ship it.")
+        );
+        let sent = server.join().unwrap();
+        assert_eq!(sent.len(), 4, "three for the probe, one for the cleanup");
+        assert_eq!(
+            sent[0]["messages"][1]["content"],
+            macalla_enhancers::endpoint::WARM_TEXT
+        );
+        assert_eq!(sent[3]["reasoning_effort"], "low", "{}", sent[3]);
+        assert!(sent[3].get("temperature").is_none(), "{}", sent[3]);
+
+        // Warming it again sends nothing: no server is left to answer.
+        let again = warm_cleanup_in(&store, &|| choice.clone(), &MemoryStore::new());
+        assert!(
+            matches!(again[0].outcome, CleanupWarm::AlreadyKnown),
+            "{again:?}"
+        );
+    }
+
+    /// A key store that counts which accounts were read.
+    #[derive(Default)]
+    struct CountingKeys(std::sync::Mutex<Vec<String>>, MemoryStore);
+
+    impl SecretStore for CountingKeys {
+        fn get(&self, account: &str) -> macalla_platform::Result<Option<String>> {
+            self.0.lock().unwrap().push(account.to_string());
+            self.1.get(account)
+        }
+        fn set(&self, account: &str, secret: &str) -> macalla_platform::Result<()> {
+            self.1.set(account, secret)
+        }
+        fn delete(&self, account: &str) -> macalla_platform::Result<()> {
+            self.1.delete(account)
+        }
+    }
+
+    #[test]
+    fn a_member_no_longer_chosen_when_its_turn_comes_is_not_warmed_or_its_key_read() {
+        let store = LearnedStore::default();
+        let keys = CountingKeys::default();
+        let ticked = pool(&[("mistral", "mistral-test"), ("openai", "gpt-test")]);
+        // The choice as stored: the pool for the first member, then Off.
+        let reads = std::cell::Cell::new(0);
+        let chosen = || {
+            reads.set(reads.get() + 1);
+            if reads.get() <= 2 {
+                ticked.clone()
+            } else {
+                CleanupChoice::Off
+            }
+        };
+        let warmed = warm_cleanup_in(&store, &chosen, &keys);
+        assert_eq!(warmed.len(), 2, "{warmed:?}");
+        assert!(
+            matches!(
+                warmed[0].outcome,
+                CleanupWarm::Failed(Error::NeedsKey { .. })
+            ),
+            "{warmed:?}"
+        );
+        assert!(
+            matches!(warmed[1].outcome, CleanupWarm::NoLongerChosen),
+            "{warmed:?}"
+        );
+        let read = keys.0.lock().unwrap().clone();
+        assert!(
+            !read.iter().any(|account| account.contains("openai")),
+            "{read:?}"
+        );
+    }
+
+    #[test]
+    fn a_member_unticked_while_others_warm_is_skipped_and_the_rest_are_not() {
+        let store = LearnedStore::default();
+        let keys = CountingKeys::default();
+        let reads = std::cell::Cell::new(0);
+        let chosen = || {
+            reads.set(reads.get() + 1);
+            if reads.get() <= 2 {
+                pool(&[
+                    ("mistral", "mistral-test"),
+                    ("openai", "gpt-test"),
+                    ("gemini", "gemini-test"),
+                ])
+            } else {
+                pool(&[("mistral", "mistral-test"), ("gemini", "gemini-test")])
+            }
+        };
+        let warmed = warm_cleanup_in(&store, &chosen, &keys);
+        assert!(
+            matches!(warmed[1].outcome, CleanupWarm::NoLongerChosen),
+            "{warmed:?}"
+        );
+        assert!(
+            matches!(
+                warmed[2].outcome,
+                CleanupWarm::Failed(Error::NeedsKey { .. })
+            ),
+            "the member still ticked is warmed: {warmed:?}"
+        );
+        let read = keys.0.lock().unwrap().clone();
+        assert!(
+            !read.iter().any(|account| account.contains("openai")),
+            "{read:?}"
+        );
+    }
+
+    #[test]
+    fn a_warm_up_waits_less_than_a_dictation_for_its_reply() {
+        let store = LearnedStore::default();
+        let keys = MemoryStore::new();
+        let warm = warm_endpoint(
+            &store,
+            "http://127.0.0.1:9",
+            "m",
+            &KeySource::None,
+            None,
+            &keys,
+        )
+        .unwrap();
+        let dictation = cleanup_endpoint(
+            &store,
+            "http://127.0.0.1:9",
+            "m",
+            &KeySource::None,
+            None,
+            &keys,
+        )
+        .unwrap();
+        assert_eq!(warm.time_limit(), std::time::Duration::from_secs(10));
+        assert!(warm.time_limit() < dictation.time_limit());
+    }
+
+    #[test]
+    fn a_failed_warm_learns_nothing_and_says_why() {
+        let store = LearnedStore::default();
+        let (address, server) =
+            serve_in_turn(vec![("500 Internal Server Error", "{}".to_string())]);
+        let warmed = warm_cleanup_in(
+            &store,
+            &|| server_choice(&address, "model"),
+            &MemoryStore::new(),
+        );
+        assert!(
+            matches!(warmed[0].outcome, CleanupWarm::Failed(Error::Core(_))),
+            "{warmed:?}"
+        );
+        assert_eq!(server.join().unwrap().len(), 1);
+        assert_eq!(store.export(), Default::default());
+    }
+
+    #[test]
+    fn only_a_chosen_endpoint_is_warmed_and_a_missing_key_sends_nothing() {
+        let store = LearnedStore::default();
+        let keys = MemoryStore::new();
+        assert!(warm_cleanup_in(&store, &|| CleanupChoice::Off, &keys).is_empty());
+        let apple = warm_cleanup_in(&store, &|| CleanupChoice::AppleIntelligence, &keys);
+        assert!(matches!(
+            apple[..],
+            [WarmedCleanup {
+                outcome: CleanupWarm::NothingToLearn,
+                ..
+            }]
+        ));
+
+        // No key is saved for either, so neither is asked anything.
+        let warmed = warm_cleanup_in(
+            &store,
+            &|| pool(&[("mistral", "mistral-test"), ("anthropic", "claude-test")]),
+            &keys,
+        );
+        assert_eq!(warmed.len(), 2, "{warmed:?}");
+        assert_eq!(warmed[0].provider, Some("mistral"));
+        assert!(
+            matches!(&warmed[0].outcome, CleanupWarm::Failed(Error::NeedsKey { provider }) if provider == "mistral"),
+            "{warmed:?}"
+        );
+        assert_eq!(warmed[1].provider, Some("anthropic"));
+        assert!(
+            matches!(warmed[1].outcome, CleanupWarm::NothingToLearn),
+            "{warmed:?}"
+        );
+        assert_eq!(store.export(), Default::default());
     }
 }

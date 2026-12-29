@@ -1,0 +1,59 @@
+# SPDX-License-Identifier: MIT
+# Scenario five-overlap: five Others voices plus You, deliberate overlaps.
+# Format is documented in fixtures/meetings/README.md.
+title|Quarterly roadmap planning, five Others voices, overlaps and interjections
+speaker|Sam|you|Eddy (English (UK))|175
+speaker|Nora|others|Daniel|175
+speaker|Tomas|others|Moira|175
+speaker|Wren|others|Karen|175
+speaker|Idris|others|Rishi|175
+speaker|Mina|others|Samantha (English (US))|175
+# voice|<renderer>|<speaker>|<voice>: voices for the qwen3 and phonon renderers
+voice|qwen3|Sam|aiden
+voice|qwen3|Nora|ryan
+voice|qwen3|Tomas|serena
+voice|qwen3|Wren|eric
+voice|qwen3|Idris|sohee
+voice|qwen3|Mina|dylan
+voice|phonon|Sam|Zoey
+voice|phonon|Nora|Preston
+voice|phonon|Tomas|Maeve
+voice|phonon|Wren|Alfie
+voice|phonon|Idris|Delia
+voice|phonon|Mina|Spencer
+turn|o01|Nora|start=0.5|Welcome, everyone. This is our planning session for next quarter, and we have three candidates for the main slot: offline mode, shared workspaces, and the new reporting page.
+turn|o02|Tomas|gap=0.3|Offline mode is the one customers ask for most. Support gets a request about it almost every week.
+turn|o03|Idris|gap=-0.8|Sorry, but asking the most does not mean it is the most valuable. The reporting page is what the large accounts keep raising in renewals.
+turn|o04|Mina|gap=0.3|Can I add some numbers? Last quarter, forty percent of the churn notes mentioned reporting, and only twelve percent mentioned offline.
+turn|i01|Wren|ref=o04,anchor=start,gap=3.0|Right.
+turn|o05|Tomas|ref=o04,anchor=end,gap=-0.6|Those numbers count customers who already left. People who need offline never signed up, so they never appear in the churn notes.
+turn|o06|Sam|ref=o05,anchor=end,gap=0.4|Can I ask a practical question? How much work is each one? I only know that offline mode is large.
+turn|o07|Nora|gap=0.3|Wren, you scoped the sharing work. Do you have a figure?
+turn|o08|Wren|gap=0.3|Roughly eight weeks for two engineers. Reporting is five weeks, and offline is closer to eleven, because of the sync conflicts.
+turn|i02|Idris|ref=o08,anchor=start,gap=2.5|Yes.
+turn|i03|Tomas|ref=o08,anchor=start,gap=5.5|Right.
+turn|o09|Mina|ref=o08,anchor=end,gap=0.3|So reporting is the cheapest, and the large accounts want it. That seems clear to me.
+turn|o10|Tomas|ref=o09,anchor=end,gap=-1.5|It is the cheapest because it is the smallest. Cheap does not mean it is right. If we do reporting now, offline slips to next year.
+turn|o11|Nora|ref=o10,anchor=end,gap=0.3|Let me try to find the middle. Idris, would the large accounts accept a first version of reporting?
+turn|o12|Idris|gap=0.3|A first version would be enough if we are honest about what it covers. Here is what I hear in renewal calls. They do not need every chart on day one. They need three things: a monthly summary they can send to their own managers, an export they can open in a spreadsheet, and a way to see which teams are using the product and which are not. If we ship those three, and we say plainly that custom charts come later, most of them will wait. What they will not accept is silence. When we left them without a date last year, two accounts started looking at other products. So the date matters as much as the feature. If the first version has a date for the second version, I can defend it in every call. If it has no date, I cannot, and I would rather we chose something else.
+turn|o13|Tomas|ref=o12,anchor=end,gap=-2.0|I can accept a smaller reporting release, as long as we also write down a date for offline mode.
+turn|o14|Wren|ref=o12,anchor=end,gap=-1.2|I agree with that, and I would put the date in the roadmap itself.
+turn|o15|Mina|ref=o13,anchor=end,gap=0.4|Then I suggest reporting first, offline second, with the offline date promised in writing. Sharing waits until the quarter after.
+turn|o16|Nora|gap=0.3|Does anyone strongly disagree?
+turn|o17|Tomas|gap=0.4|No, I can live with that.
+turn|o18|Sam|gap=0.3|I do not disagree, but I want a check in at week six, so we can stop if reporting runs long.
+turn|i04|Wren|ref=o18,anchor=start,gap=2.5|Good idea.
+turn|o19|Nora|ref=o18,anchor=end,gap=0.3|Done. We will check at week six. Mina, will you write up the decision?
+turn|o20|Mina|gap=0.25|Yes, I will send it today.
+turn|o21|Idris|gap=-0.5|And I will tell the large accounts on Monday.
+turn|o21b|Wren|ref=o21,anchor=end,gap=0.3|One more thing on staffing. Reporting needs two engineers, and Tomas and I are both booked on the offline design until the end of the month.
+turn|o21c|Tomas|ref=o21b,anchor=end,gap=-0.7|That is true, but the design work is mostly finished. I can move to reporting in two weeks.
+turn|o21d|Nora|ref=o21c,anchor=end,gap=0.3|Two weeks is too late for a five week project. Can anyone cover the first two weeks?
+turn|i05|Mina|ref=o21d,anchor=start,gap=1.5|Possibly.
+turn|o21e|Idris|ref=o21d,anchor=end,gap=0.3|I know a contractor who built the export tool for another team. She could start on Monday, and she would only need a few days to learn our data model.
+turn|o21f|Sam|ref=o21e,anchor=end,gap=0.4|Is there budget for that? I would need to ask finance before we promise anything.
+turn|o21g|Mina|ref=o21f,anchor=end,gap=-0.6|I have some room in the quarterly budget. Enough for about three weeks.
+turn|o21h|Nora|ref=o21g,anchor=end,gap=0.3|Good. Mina, please confirm the figure with finance, and Idris, please ask her if she is free.
+turn|i06|Tomas|ref=o21h,anchor=start,gap=2.5|Sounds good.
+turn|o21i|Idris|ref=o21h,anchor=end,gap=0.25|I will message her this afternoon.
+turn|o22|Nora|ref=o21i,anchor=end,gap=0.3|Thank you all. We are done.

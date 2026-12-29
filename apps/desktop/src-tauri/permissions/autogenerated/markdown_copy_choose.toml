@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-markdown-copy-choose"
+description = "Enables the markdown_copy_choose command without any pre-configured scope."
+commands.allow = ["markdown_copy_choose"]
+
+[[permission]]
+identifier = "deny-markdown-copy-choose"
+description = "Denies the markdown_copy_choose command without any pre-configured scope."
+commands.deny = ["markdown_copy_choose"]

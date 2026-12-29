@@ -42,6 +42,10 @@ struct Inner {
     frames_in: u64,
     /// 16 kHz frames handed out so far, after the delay was trimmed.
     frames_out: u64,
+    /// Device-rate frames pushed in so far, consumed or still pending. Not
+    /// `frames_in` plus `pending`: a short final chunk leaves padding in
+    /// `pending` that was never given.
+    frames_given: u64,
 }
 
 impl Resampler {
@@ -78,6 +82,7 @@ impl Resampler {
                 delay_left,
                 frames_in: 0,
                 frames_out: 0,
+                frames_given: 0,
             }),
         })
     }
@@ -85,6 +90,19 @@ impl Resampler {
     /// The device rate this was built for.
     pub fn input_rate(&self) -> u32 {
         self.input_rate
+    }
+
+    /// 16 kHz samples owed for the input pushed so far that have not come
+    /// out yet: the part-chunk waiting in `pending` and the filter's delay.
+    /// 0 at 16 kHz, and 0 after [`Resampler::finish_into`]. What has come
+    /// out plus this is the input's length at 16 kHz, rounded.
+    pub fn held(&self) -> u64 {
+        self.inner.as_ref().map_or(0, |inner| {
+            let given = (inner.frames_given as f64 * f64::from(SAMPLE_RATE)
+                / f64::from(inner.input_rate))
+            .round() as u64;
+            given.saturating_sub(inner.frames_out)
+        })
     }
 
     /// Push mono samples at the device rate; append 16 kHz mono to `out`.
@@ -100,6 +118,7 @@ impl Resampler {
         // 5.3 times the audio took 28.6 times as long, 12.6 s for 13 minutes.
         // The live path pushes a few hundred samples at a time and never saw
         // it. Output is unchanged; see the chunk-size test below.
+        inner.frames_given += mono.len() as u64;
         for piece in mono.chunks(CHUNK * 4) {
             inner.pending.extend_from_slice(piece);
             while inner.pending.len() >= inner.fft.input_frames_next() {

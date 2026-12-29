@@ -42,11 +42,24 @@ earshot.workspace = true
 # PC without those instructions. macOS needs none of this: transcribe-cpp
 # pins a portable CPU floor there itself. The modules must ship beside the
 # executable; apps/desktop stages them for the installer.
+#
+# Vulkan is one more loadable module (ggml-vulkan.dll, about 45 MB): when the
+# person allows it (`set_gpu_allowed`), a PC with a Vulkan driver runs the
+# engines on its graphics card, and a PC without one skips the module and stays
+# on the CPU. Building it needs the Vulkan SDK
+# (VULKAN_SDK set, glslc on PATH) on Windows only; macOS uses Metal and is
+# unaffected.
 [target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
-transcribe-cpp = { workspace = true, optional = true, features = ["dynamic-backends"] }
+transcribe-cpp = { workspace = true, optional = true, features = ["dynamic-backends", "vulkan"] }
 
 [dev-dependencies]
 # To gzip-encode a fake server reply in the cap test below: pulled in
 # transitively already by ureq's own default `gzip` feature, so this adds no
 # new code to the dependency tree, only a direct name for it in test code.
 flate2 = "1"
+
+# Benchmark tool: run a transcribe.cpp diarization model over a WAV and write
+# RTTM for bench/der.py. See bench/diarize_scores.sh.
+[[example]]
+name = "diarize_rttm"
+required-features = ["engine-transcribe"]

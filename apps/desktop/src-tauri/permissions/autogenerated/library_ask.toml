@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-library-ask"
+description = "Enables the library_ask command without any pre-configured scope."
+commands.allow = ["library_ask"]
+
+[[permission]]
+identifier = "deny-library-ask"
+description = "Denies the library_ask command without any pre-configured scope."
+commands.deny = ["library_ask"]

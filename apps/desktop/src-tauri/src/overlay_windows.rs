@@ -24,10 +24,20 @@
 //! (see `dictation.rs` on quitting). Posted after `set_position`, which goes
 //! the same way, so the overlay appears where it was placed.
 
+//!
+//! The meeting pill is shown and hidden the same way, and its focus is
+//! handled here too, as the few Win32 calls `pill_focus` decides on: its
+//! window's `WS_EX_NOACTIVATE`, which window has the foreground, and giving
+//! the foreground back. These take and return a window handle as a number
+//! (`pill_focus::Handle`), which is never a pointer to anything here.
+
+use crate::pill_focus::Handle;
 use tauri::{WebviewWindow, Wry};
+use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    SetWindowPos, ShowWindow, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE,
+    GetForegroundWindow, GetWindowLongPtrW, IsWindow, SetForegroundWindow, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, GWL_EXSTYLE, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, WS_EX_NOACTIVATE,
 };
 
 /// Show `overlay` on top of everything, leaving focus where it is.
@@ -63,4 +73,52 @@ pub(crate) fn hide(overlay: &WebviewWindow<Wry>) {
         // SAFETY: as in `show`.
         unsafe { ShowWindow(hwnd.0 as _, SW_HIDE) };
     });
+}
+
+/// `window`'s handle, as a number.
+pub(crate) fn handle(window: &WebviewWindow<Wry>) -> Option<Handle> {
+    window.hwnd().ok().map(|hwnd| hwnd.0 as Handle)
+}
+
+/// The window that has the foreground, if any.
+pub(crate) fn foreground() -> Option<Handle> {
+    // SAFETY: takes nothing; a null handle is no window.
+    let hwnd = unsafe { GetForegroundWindow() };
+    (!hwnd.is_null()).then_some(hwnd as Handle)
+}
+
+/// Whether `window` is still a window.
+pub(crate) fn exists(window: Handle) -> bool {
+    // SAFETY: IsWindow takes any handle, a stale one included, and only
+    // says whether it names a window.
+    unsafe { IsWindow(window as HWND) != 0 }
+}
+
+/// Give the foreground to `window`, and say whether Windows did. Windows
+/// allows it only while this process has the foreground or had the last
+/// input, so call it before the pill gives that up. A plain
+/// `SetForegroundWindow`: tao's way past a refusal (a synthetic Alt press,
+/// `force_window_active`) is not copied, since a key Macalla sends itself
+/// would reach its own shortcut hook.
+pub(crate) fn bring_forward(window: Handle) -> bool {
+    // SAFETY: the pill's own handle, or one `exists` has just checked; no
+    // pointer is passed, and a stale handle is refused, not dereferenced.
+    unsafe { SetForegroundWindow(window as HWND) != 0 }
+}
+
+/// Set or clear `WS_EX_NOACTIVATE` on `window`, Macalla's own, leaving its
+/// other extended styles as they are. Read when the window is next clicked
+/// or shown, so the show after it needs nothing more.
+pub(crate) fn set_no_activate(window: Handle, on: bool) {
+    let hwnd = window as HWND;
+    // SAFETY: Macalla's own window's handle, on its own thread; the style
+    // is a number, and no pointer is passed.
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let flag = WS_EX_NOACTIVATE as isize;
+        let next = if on { style | flag } else { style & !flag };
+        if next != style {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
+        }
+    }
 }

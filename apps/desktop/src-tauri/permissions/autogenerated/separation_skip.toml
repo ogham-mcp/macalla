@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-separation-skip"
+description = "Enables the separation_skip command without any pre-configured scope."
+commands.allow = ["separation_skip"]
+
+[[permission]]
+identifier = "deny-separation-skip"
+description = "Denies the separation_skip command without any pre-configured scope."
+commands.deny = ["separation_skip"]

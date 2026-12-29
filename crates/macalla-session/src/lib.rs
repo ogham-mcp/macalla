@@ -45,11 +45,20 @@ pub mod cloud_pool;
 pub mod dictionary;
 mod failover;
 pub mod history;
+pub mod import;
+pub mod learned;
+pub mod library_ask;
 pub mod live_meeting;
 pub mod meeting;
+pub mod meeting_copy;
+pub mod meetings;
 pub mod openrouter;
 pub mod output;
 pub mod providers;
+pub mod recording;
+pub mod separation;
+#[cfg(test)]
+mod separation_fake;
 pub mod summary;
 pub mod translate;
 
@@ -247,9 +256,16 @@ pub enum Error {
     #[error("{path} is not a WebVTT file: it does not start with WEBVTT")]
     NotWebVtt { path: PathBuf },
 
-    /// An SRT subtitle file, which Macalla does not read yet.
-    #[error("{path} is an SRT file, and SRT is not supported yet")]
-    SrtNotSupported { path: PathBuf },
+    /// A file named `.srt` that holds no cue with words in it. Read as plain
+    /// text it would lose its speakers and times without saying so.
+    #[error("{path} is not a SubRip file: it holds no cue with words in it")]
+    NotSrt { path: PathBuf },
+
+    /// A file a person said is an Otter.ai export that is not in its shape.
+    /// Read as plain text it would lose its speakers and times without
+    /// saying so.
+    #[error("{path} is not an Otter transcript: it does not have speaker headers with times")]
+    NotOtterTxt { path: PathBuf },
 
     /// A file brought to a meeting could not be opened to see what it holds.
     #[error("reading {path}: {source}")]
@@ -287,6 +303,16 @@ pub enum Error {
     /// is returned as an error only when nothing at all was heard.
     #[error("the call audio's format changed during the live meeting")]
     CallAudioFormatChanged,
+
+    /// The call's audio output changed while a live meeting heard it: on
+    /// Windows, the default output for calls or for everything else became
+    /// another device, as plugging in a headset does, or the device heard
+    /// went away. The meeting no longer heard the call, so it ended on both
+    /// streams and kept what they had heard, with this as its `ended_early`
+    /// reason; it is returned as an error only when nothing at all was
+    /// heard.
+    #[error("the call audio's output device changed during the live meeting")]
+    CallAudioDeviceChanged,
 
     /// The call's audio opened for a live meeting, and then would not start.
     /// Returned before either source is heard, so nothing is held: a meeting
@@ -710,12 +736,30 @@ pub enum EnhancementOutcome {
     /// enhanced and still be this: the segments that came back in time are
     /// in the document.
     OutOfTime,
-    /// It failed, and the document is Tier 0.
-    Failed,
+    /// It failed, and the document is Tier 0. Why, when the request was
+    /// sorted into a reason ([`macalla_core::Error::EnhanceRefused`]): for a
+    /// pool, the first refused key, account or credit any member gave,
+    /// otherwise the last member asked; on this machine, the last segment
+    /// that had one. `None` for any other failure, such as a reply that could not
+    /// be read or a provider that panicked.
+    Failed(Option<EnhancementRefusal>),
     /// It was not asked, or not waited for: it could not serve right now
     /// (Apple Intelligence switched off), or `cancel` said
     /// [`Waiting::DeliverNow`] or [`Waiting::WithoutEnhancement`].
     Skipped,
+}
+
+/// Why a dictation's Enhancement request failed, as the provider's reply
+/// (or the lack of one) says ([`EnhancementOutcome::Failed`]). Typed, never
+/// words.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EnhancementRefusal {
+    pub reason: macalla_core::CloudReason,
+    /// The pool member whose failure this is, by its id in
+    /// [`providers::PROVIDERS`], since it need not be the first ticked one
+    /// [`EnhancingWith::Provider`] names. `None` when Enhancement is not a
+    /// pool, so [`EnhancingWith`] already names who failed.
+    pub provider: Option<&'static str>,
 }
 
 /// What [`paste`] did.
@@ -815,6 +859,11 @@ pub struct Session {
     /// True while the local engine has been dropped to free memory; the next
     /// dictation rebuilds it ([`Session::ensure_engine_loaded`]).
     engine_unloaded: bool,
+    /// The speaker separator meetings borrow, loaded once on the first
+    /// meeting that asks and shared by every [`meeting::MeetingTools`] this
+    /// session lends, with its speed check's verdict
+    /// ([`Session::live_separation`]).
+    separators: Arc<separation::Separators>,
 }
 
 /// A cloud transcription engine, ready for the next key release.
@@ -948,6 +997,31 @@ impl SttEngine for Unloaded {
     }
 }
 
+/// How much quiet noise [`Session::warm_up`] runs the engine on: long enough
+/// for one real run of every engine, short enough to cost little on a
+/// processor.
+const WARM_UP: Duration = Duration::from_millis(500);
+
+/// `len` samples of quiet white noise, about -50 dBFS at its peak, the
+/// same every time: a fixed-seed linear congruential generator (Knuth's
+/// MMIX constants). Noise rather than zeros, so an engine that skips
+/// digital silence still runs its model; quiet enough to be heard as
+/// nothing.
+fn warm_up_noise(len: usize) -> Vec<f32> {
+    const PEAK: f32 = 0.003_16;
+    let mut state: u64 = 0x004d_6163_616c_6c61;
+    (0..len)
+        .map(|_| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            // The top 24 bits, as a fraction in [0, 1), then centred.
+            let unit = (state >> 40) as f32 / (1u64 << 24) as f32;
+            (unit * 2.0 - 1.0) * PEAK
+        })
+        .collect()
+}
+
 /// How long to wait for an answer -- a cloud engine's, or Enhancement's --
 /// and how often to report.
 #[derive(Debug, Clone, Copy)]
@@ -1059,6 +1133,7 @@ impl Session {
             load_dictionary(config.dictionary.as_deref(), DICTIONARY_CANDIDATES)?;
         let cleanup = config.cleanup.clone();
         let mut session = Self::from_opened(engine, cloud, dictionary, label, config)?;
+        session.separators = Arc::new(separation::Separators::installed());
         session.replace_cleanup(&cleanup, keys);
         Ok(session)
     }
@@ -1175,6 +1250,9 @@ impl Session {
             local_id,
             build_engine: macalla_engines::registry::open,
             engine_unloaded: false,
+            // A session over an engine the caller chose loads no separator;
+            // only `open` looks for the installed model.
+            separators: Arc::new(separation::Separators::none()),
         }
     }
 
@@ -1215,7 +1293,17 @@ impl Session {
             detector: self.detector,
             cleanup: self.cleanup.clone(),
             open_another: Arc::new(move || registry::open(id, &language)),
+            separator: None,
+            separators: Arc::clone(&self.separators),
         })
+    }
+
+    /// Whether live meetings on this computer get the speaker separator, from
+    /// the speed check run when it loaded. `None` until a meeting, or the
+    /// app's warm-up after an update, has asked for it, and when no
+    /// separation model is installed. Asking loads nothing.
+    pub fn live_separation(&self) -> Option<separation::LiveSeparation> {
+        self.separators.verdict()
     }
 
     /// Whether the voice-activity gate runs in front of the engine.
@@ -1413,6 +1501,23 @@ impl Session {
     /// host's idle timer checks this before unloading again.
     pub fn engine_loaded(&self) -> bool {
         !self.engine_unloaded
+    }
+
+    /// Run the on-device engine once on [`WARM_UP`] of quiet noise
+    /// ([`warm_up_noise`]) and say how
+    /// long it took. A model's first run on a graphics card is its slow one
+    /// (seconds, against a fraction of a second warm), so a host can pay it
+    /// here rather than in the first dictation, and learn that the card ran
+    /// a model at all. Never the cloud engine, so nothing leaves the
+    /// machine. An unloaded engine, or none, is an error rather than loaded
+    /// for it. The caller picks the thread: the inference one, as for a
+    /// dictation.
+    pub fn warm_up(&self) -> Result<Duration> {
+        let started = Instant::now();
+        let samples = (SAMPLE_RATE as u64 * WARM_UP.as_millis() as u64 / 1_000) as usize;
+        let quiet = AudioSegment::new(warm_up_noise(samples), 0);
+        stt::transcribe_segment(self.engine.as_ref(), &quiet, &self.context)?;
+        Ok(started.elapsed())
     }
 
     /// Whether this engine is worth unloading: one that keeps a downloaded
@@ -1844,6 +1949,7 @@ impl Session {
                 paste_ms: None,
                 total_ms: millis_since(started),
                 overruns: 0,
+                skipped: 0,
             },
             // Audio that already existed was not listened through anything.
             device: String::new(),
@@ -2153,6 +2259,11 @@ trait AudioSource {
     fn finish_into(self, out: &mut Vec<f32>) -> macalla_platform::Result<usize>;
     fn overruns(&self) -> u64;
     fn stream_warnings(&self) -> u64;
+    /// Frames the device skipped, put back as silence. 0 for a source that
+    /// cannot tell, which is every fake here but one.
+    fn skipped(&self) -> u64 {
+        0
+    }
 }
 
 impl AudioSource for Capture {
@@ -2173,6 +2284,9 @@ impl AudioSource for Capture {
     }
     fn stream_warnings(&self) -> u64 {
         Capture::stream_warnings(self)
+    }
+    fn skipped(&self) -> u64 {
+        Capture::skipped(self)
     }
 }
 
@@ -2335,6 +2449,9 @@ fn record<S: AudioSource, T: Into<StopSignal>, C: Into<Waiting>>(
         on_progress(Progress::Capped(setup.max_duration));
     }
     let overruns = source.overruns();
+    // Read before `finish_into`, so it can miss a skip from a callback that
+    // lands in between. It is only for diagnostics.
+    let skipped = source.skipped();
     let stream_warnings = source.stream_warnings();
     samples.clear();
     // Same reasoning as the poll above: keep the tail, then report.
@@ -2440,6 +2557,7 @@ fn record<S: AudioSource, T: Into<StopSignal>, C: Into<Waiting>>(
             paste_ms: None,
             total_ms: millis_since(release),
             overruns,
+            skipped,
         },
         device,
         device_fault,
@@ -3439,6 +3557,56 @@ mod tests {
     }
 
     #[test]
+    fn a_warm_up_runs_the_on_device_engine_once_on_quiet_noise() {
+        let engine = FakeEngine::new(EngineCaps::stream_first());
+        let pushed = Arc::clone(&engine.pushed);
+        let s = session(engine);
+        s.warm_up().expect("a fake engine warms up");
+        assert!(*pushed.lock().unwrap() > 0, "the engine was run");
+        let batch = session(FakeEngine::new(EngineCaps::batch()));
+        batch.warm_up().expect("a batch engine warms up too");
+    }
+
+    #[test]
+    fn a_warm_up_hears_quiet_noise_not_digital_silence() {
+        let noise = warm_up_noise(8_000);
+        assert_eq!(noise.len(), 8_000);
+        assert_eq!(noise, warm_up_noise(8_000), "the same every time");
+        let peak = noise.iter().fold(0.0_f32, |m, s| m.max(s.abs()));
+        // About -50 dBFS: well above zero, far below speech.
+        assert!(peak > 0.001 && peak <= 0.0032, "{peak}");
+        assert!(
+            noise.iter().filter(|s| **s == 0.0).count() < 10,
+            "not silence"
+        );
+        let mean = noise.iter().sum::<f32>() / noise.len() as f32;
+        assert!(mean.abs() < 0.0003, "centred: {mean}");
+    }
+
+    #[test]
+    fn a_warm_up_never_reaches_the_cloud_engine() {
+        let cloud = CloudFake::answering("never");
+        let calls = Arc::clone(&cloud.calls);
+        let s = cloud_session_with(
+            Box::new(FakeEngine::new(EngineCaps::stream_first())),
+            cloud,
+            false,
+        );
+        s.warm_up().unwrap();
+        assert!(calls.lock().unwrap().is_empty(), "nothing left the machine");
+    }
+
+    #[test]
+    fn a_warm_up_is_refused_without_an_on_device_engine() {
+        let mut s = session(FakeEngine::new(EngineCaps::stream_first()));
+        s.unload_engine();
+        assert!(
+            s.warm_up().is_err(),
+            "an unloaded engine is not loaded again for it"
+        );
+    }
+
+    #[test]
     fn an_unloaded_engine_frees_then_rebuilds_on_demand() {
         // The reload goes through an injected builder, so the test never loads
         // a real model: exactly why `build_engine` is a field.
@@ -3789,6 +3957,73 @@ mod tests {
         assert!((levels[0].peak - 0.1).abs() < 1e-4, "got {levels:?}");
         assert_eq!(d.document.to_plain().trim(), "Hello there");
         assert!(d.device_fault.is_none());
+    }
+
+    /// A source that says its device skipped `frames` frames.
+    struct Skipping<S> {
+        source: S,
+        frames: u64,
+    }
+
+    impl<S: AudioSource> AudioSource for Skipping<S> {
+        fn device_name(&self) -> &str {
+            self.source.device_name()
+        }
+        fn play(&mut self) -> macalla_platform::Result<()> {
+            self.source.play()
+        }
+        fn poll_into(&mut self, out: &mut Vec<f32>) -> macalla_platform::Result<usize> {
+            self.source.poll_into(out)
+        }
+        fn finish_into(self, out: &mut Vec<f32>) -> macalla_platform::Result<usize> {
+            self.source.finish_into(out)
+        }
+        fn overruns(&self) -> u64 {
+            self.source.overruns()
+        }
+        fn stream_warnings(&self) -> u64 {
+            self.source.stream_warnings()
+        }
+        fn skipped(&self) -> u64 {
+            self.frames
+        }
+    }
+
+    #[test]
+    fn what_the_device_skipped_reaches_the_dictation_timing() {
+        let s = session(FakeEngine::new(EngineCaps::stream_first()));
+        let mut polls = 0;
+        let d = record(
+            &Setup {
+                engine: s.engine.as_ref(),
+                pipeline: &s.pipeline,
+                context: &s.context,
+                max_duration: Duration::from_secs(5),
+                detector: energy,
+                cleanup: None,
+                enhancement_wait: Wait {
+                    tick: ENHANCEMENT_TICK,
+                    cap: ENHANCEMENT_WAIT,
+                },
+            },
+            Skipping {
+                source: FakeSource {
+                    polls_left: 100,
+                    dies: false,
+                },
+                frames: 480,
+            },
+            None,
+            None,
+            &mut || {
+                polls += 1;
+                polls > 3
+            },
+            &mut || false,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(d.timing.skipped, 480);
     }
 
     #[test]
@@ -4163,6 +4398,75 @@ mod tests {
             .position(|s| s.to_bits() == heard[0].to_bits())
             .unwrap();
         assert_eq!(&captured[first..first + heard.len()], &heard[..]);
+    }
+
+    /// `batches` with the polls in `lost` replaced by zeros, as the
+    /// microphone delivers a stretch its ring dropped or its device skipped.
+    fn with_zeros(batches: &[Vec<f32>], lost: std::ops::Range<usize>) -> Vec<Vec<f32>> {
+        batches
+            .iter()
+            .enumerate()
+            .map(|(i, b)| {
+                if lost.contains(&i) {
+                    vec![0.0; b.len()]
+                } else {
+                    b.clone()
+                }
+            })
+            .collect()
+    }
+
+    /// What the gate hands on from `batches`, and whether it heard speech.
+    fn gated(batches: &[Vec<f32>]) -> (Vec<f32>, bool) {
+        let mut gate = Gate::new(Box::new(Threshold), VadConfig::default());
+        let (mut heard, mut out) = (Vec::new(), Vec::new());
+        for batch in batches {
+            gate.filter(batch, &mut out);
+            heard.extend_from_slice(&out);
+        }
+        (heard, gate.heard_speech())
+    }
+
+    #[test]
+    fn zeros_where_the_microphone_lost_audio_are_heard_as_the_quiet_they_replace() {
+        // The microphone puts zeros where audio was lost, so a dictation
+        // gets silence in place of a splice. The gate must treat them as
+        // the room's quiet: same decisions, same samples handed on, with
+        // zeros in place of the quiet they stand for.
+
+        // Quiet with a quarter second lost in it: nothing reaches the engine.
+        let quiet = numbered(&[], 40);
+        let (heard, speech) = gated(&with_zeros(&quiet, 10..15));
+        assert!(heard.is_empty(), "{} samples handed on", heard.len());
+        assert!(!speech);
+
+        // Speech, then a quarter second lost inside the hangover, then more
+        // speech: the engine hears exactly what it heard with the room's
+        // quiet there, the lost stretch as zeros.
+        let spoken = numbered(&[20..30, 35..45], 70);
+        let (plain, _) = gated(&spoken);
+        let (filled, speech) = gated(&with_zeros(&spoken, 30..35));
+        assert!(speech);
+        assert_eq!(filled.len(), plain.len(), "same stretch handed on");
+        let lost: std::collections::HashSet<u32> = spoken[30..35]
+            .concat()
+            .iter()
+            .map(|s| s.to_bits())
+            .collect();
+        for (i, (f, p)) in filled.iter().zip(&plain).enumerate() {
+            if lost.contains(&p.to_bits()) {
+                assert_eq!(*f, 0.0, "sample {i} was lost and is a zero");
+            } else {
+                assert_eq!(f.to_bits(), p.to_bits(), "sample {i}");
+            }
+        }
+
+        // And the speech detector dictation really uses hears zeros as no
+        // speech at all.
+        let zeros = AudioSegment::new(vec![0.0; 2 * SAMPLE_RATE as usize], 0);
+        assert!(Vad::new(speech_detector(), VadConfig::default())
+            .segment(&zeros)
+            .is_empty());
     }
 
     #[test]
@@ -5868,8 +6172,41 @@ mod tests {
         fn exit(&self, _: &tracing::span::Id) {}
     }
 
+    /// Interested in every callsite, keeps nothing. Set once as the global
+    /// default by [`info_log_of`], so a callsite first reached on another
+    /// test's thread, with no subscriber of its own, is not cached as never
+    /// logging while a capture is live on this one; that made a capture miss
+    /// a line when tests sharing a callsite ran in parallel.
+    struct Discard;
+
+    impl tracing::Subscriber for Discard {
+        fn register_callsite(
+            &self,
+            _: &'static tracing::Metadata<'static>,
+        ) -> tracing::subscriber::Interest {
+            tracing::subscriber::Interest::sometimes()
+        }
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            false
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, _: &tracing::Event<'_>) {}
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
     /// The default log's lines while `run` runs on this thread.
-    fn info_log_of(run: impl FnOnce()) -> Vec<String> {
+    pub(crate) fn info_log_of(run: impl FnOnce()) -> Vec<String> {
+        static GLOBAL: std::sync::Once = std::sync::Once::new();
+        GLOBAL.call_once(|| {
+            // Fails only if a global default is already set, which no test
+            // here does; either way the cache has a subscriber to ask.
+            let _ = tracing::subscriber::set_global_default(Discard);
+        });
         let lines = std::sync::Arc::default();
         tracing::subscriber::with_default(InfoLog(std::sync::Arc::clone(&lines)), run);
         let lines = lines.lock().unwrap().clone();
@@ -7747,7 +8084,7 @@ mod tests {
         let (fake, _) = FakeCleanup::new(failing, at_once);
         let (s, d) = kubectl_ran(remote(fake), ROOMY, &mut || Waiting::Continue);
         assert_eq!(d.document.to_plain(), tier0_of(&s, &["kubectl ran"]));
-        assert_eq!(d.enhancement, Some(EnhancementOutcome::Failed));
+        assert_eq!(d.enhancement, Some(EnhancementOutcome::Failed(None)));
         assert!(d.late_cleanup.is_none(), "nothing more is coming");
 
         let (fake, requests) = FakeCleanup::new(|_, text| Ok(text.into()), at_once);
@@ -7770,6 +8107,76 @@ mod tests {
         assert!(d.late_cleanup.is_none());
     }
 
+    fn key_refused(_: usize, _: &str) -> macalla_core::Result<String> {
+        Err(macalla_core::Error::EnhanceRefused {
+            backend: "fake-cleanup",
+            reason: macalla_core::CloudReason::KeyRefused,
+            message: "the request to https://api.example.com failed: http status 401".into(),
+        })
+    }
+
+    #[test]
+    fn a_remote_refusal_says_failed_with_the_reason_the_provider_gave() {
+        let (fake, _) = FakeCleanup::new(key_refused, at_once);
+        let (s, d) = kubectl_ran(remote(fake), ROOMY, &mut || Waiting::Continue);
+        assert_eq!(d.document.to_plain(), tier0_of(&s, &["kubectl ran"]));
+        assert_eq!(
+            d.enhancement,
+            Some(EnhancementOutcome::Failed(Some(EnhancementRefusal {
+                reason: macalla_core::CloudReason::KeyRefused,
+                provider: None,
+            })))
+        );
+    }
+
+    #[test]
+    fn a_pool_that_every_model_refused_says_failed_with_the_last_reason_and_who_gave_it() {
+        let (first, _) = FakeCleanup::new(failing, at_once);
+        let (second, _) = FakeCleanup::new(key_refused, at_once);
+        let s = waiting_up_to(
+            cleaning_with(
+                Lines {
+                    during: vec!["cube control ran"],
+                    at_release: vec![],
+                },
+                pool(vec![("openai", first), ("anthropic", second)]),
+            ),
+            ROOMY,
+        );
+        let d = dictate_for(&s, 4);
+        assert_eq!(
+            d.enhancement,
+            Some(EnhancementOutcome::Failed(Some(EnhancementRefusal {
+                reason: macalla_core::CloudReason::KeyRefused,
+                provider: Some("anthropic"),
+            }))),
+            "named by the member that refused, not the first ticked"
+        );
+    }
+
+    #[test]
+    fn on_this_machine_a_refused_segment_says_failed_with_its_reason() {
+        let (fake, _) = FakeCleanup::new(key_refused, at_once);
+        let s = waiting_up_to(
+            cleaning(
+                Lines {
+                    during: vec!["the build passed."],
+                    at_release: vec!["we can ship"],
+                },
+                fake,
+            ),
+            ROOMY,
+        );
+        let d = dictate_for(&s, 4);
+        assert_eq!(
+            d.enhancement,
+            Some(EnhancementOutcome::Failed(Some(EnhancementRefusal {
+                reason: macalla_core::CloudReason::KeyRefused,
+                provider: None,
+            })))
+        );
+    }
+
     #[test]
     fn on_this_machine_every_segment_failing_says_failed_but_unchanged_ones_do_not() {
         let (fake, _) = FakeCleanup::new(failing, at_once);
@@ -7784,7 +8191,7 @@ mod tests {
             ROOMY,
         );
         let d = dictate_for(&s, 4);
-        assert_eq!(d.enhancement, Some(EnhancementOutcome::Failed));
+        assert_eq!(d.enhancement, Some(EnhancementOutcome::Failed(None)));
         assert!(d.late_cleanup.is_none());
 
         let (fake, requests) = FakeCleanup::new(|_, text| Ok(text.into()), at_once);

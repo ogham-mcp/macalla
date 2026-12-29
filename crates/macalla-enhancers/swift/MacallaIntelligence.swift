@@ -6,8 +6,9 @@
 // crates/macalla-engines/swift: only integers and heap C strings cross, and
 // the caller frees every string with `macalla_ai_string_free`.
 //
-// THREADING: `macalla_ai_respond` and `macalla_ai_respond_shaped` block the
-// calling thread while the model answers. Call them from a worker thread:
+// THREADING: `macalla_ai_respond`, `macalla_ai_respond_shaped` and
+// `macalla_ai_shaped_counts` block the calling thread while the model answers
+// or counts. Call them from a worker thread:
 // never the main thread, which deadlocks, and never the audio callback.
 
 import Foundation
@@ -224,6 +225,60 @@ private final class ShapeReader {
     }
 }
 
+/// Whether `macalla_ai_respond_shaped` can say how many tokens a reply took
+/// (`Response.usage`, macOS 27.0), which is the only way it can tell a reply
+/// cut at its limit from one that finished.
+@_cdecl("macalla_ai_reports_reply_tokens")
+public func macallaAiReportsReplyTokens() -> Bool {
+    if #available(macOS 27.0, *) { return true }
+    return false
+}
+
+/// The model's window and what one shaped request takes of it, counted by the
+/// model's own tokenizer, written to `countsOut` in this order: the window
+/// (`contextSize`), the instructions, the schema built from `shape`, and the
+/// prompt `text`. Returns false, writing nothing, when they cannot be
+/// counted: `tokenCount` is macOS 26.4 and later, and on an older macOS the
+/// caller goes on without them. Also false when the shape cannot be built
+/// or the counts do not come within `timeoutMs`.
+///
+/// Only counts: what the counts mean for the reply's limit is decided by the
+/// caller (`reply_limit` in `crates/macalla-enhancers/src/apple.rs`).
+@_cdecl("macalla_ai_shaped_counts")
+public func macallaAiShapedCounts(
+    _ instructions: UnsafePointer<CChar>,
+    _ text: UnsafePointer<CChar>,
+    _ shape: UnsafePointer<CChar>,
+    _ timeoutMs: UInt32,
+    _ countsOut: UnsafeMutablePointer<Int32>
+) -> Bool {
+    guard #available(macOS 26.4, *) else { return false }
+    let instructions = String(cString: instructions)
+    let text = String(cString: text)
+    let shape = String(cString: shape)
+    let box = Box<[Int]?>(nil)
+    let done = DispatchSemaphore(value: 0)
+    let task = Task.detached {
+        let model = SystemLanguageModel.default
+        if let schema = try? ShapeReader().schema(from: shape),
+           let i = try? await model.tokenCount(for: Instructions(instructions)),
+           let s = try? await model.tokenCount(for: schema),
+           let p = try? await model.tokenCount(for: Prompt(text)) {
+            box.value = [model.contextSize, i, s, p]
+        }
+        done.signal()
+    }
+    if done.wait(timeout: .now() + .milliseconds(Int(timeoutMs))) == .timedOut {
+        task.cancel()
+        return false
+    }
+    guard let counts = box.value else { return false }
+    for (at, count) in counts.enumerated() {
+        countsOut[at] = Int32(clamping: count)
+    }
+    return true
+}
+
 /// The model's reply to `text` under `instructions`, constrained to the shape
 /// described by `shape` (JSON, see `ShapeReader`), as its JSON in a heap C
 /// string; or null, with either `declinedOut` set or a message in `errorOut`
@@ -236,25 +291,50 @@ private final class ShapeReader {
 /// that cannot be built, or a call that throws, is an error: there is no
 /// plain-text retry, because a summary asked for as plain text left out every
 /// quote when measured on 2026-09-13.
+///
+/// `maxTokens`, when above 0, is the reply's limit
+/// (`maximumResponseTokens`, macOS 26.0). A reply that reaches it does not
+/// throw: it comes back as the start of the answer, closed into valid JSON,
+/// and its content still says it is complete (`GeneratedContent.isComplete`
+/// was true on a reply cut at 200 tokens, on a Mac mini (M1), macOS 27.2.1,
+/// on 2026-12-16). What tells a cut is the tokens the model wrote
+/// (`Response.usage`, macOS 27.0), which reached the limit exactly there.
+/// They are written to `outputTokensOut` for every reply, or -1 on an older
+/// macOS or with no reply. Whether the reply was cut is decided by the
+/// caller (`was_cut` in `crates/macalla-enhancers/src/apple.rs`).
 @_cdecl("macalla_ai_respond_shaped")
 public func macallaAiRespondShaped(
     _ instructions: UnsafePointer<CChar>,
     _ text: UnsafePointer<CChar>,
     _ shape: UnsafePointer<CChar>,
     _ timeoutMs: UInt32,
+    _ maxTokens: Int32,
     _ declinedOut: UnsafeMutablePointer<Bool>,
-    _ errorOut: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>
+    _ errorOut: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>,
+    _ outputTokensOut: UnsafeMutablePointer<Int32>
 ) -> UnsafeMutablePointer<CChar>? {
     let instructions = String(cString: instructions)
     let text = String(cString: text)
     let shape = String(cString: shape)
-    return answer(within: timeoutMs, declinedOut, errorOut) {
+    let limit: Int? = maxTokens > 0 ? Int(maxTokens) : nil
+    // Written by the task just before it returns a reply, and read only when
+    // a reply came back, so after the semaphore in `answer`, as `Box`
+    // explains. A request that timed out is never read: its task may still
+    // be running.
+    let outputTokens = Box<Int32>(-1)
+    let reply = answer(within: timeoutMs, declinedOut, errorOut) {
         let schema = try ShapeReader().schema(from: shape)
         let session = LanguageModelSession(instructions: instructions)
         let reply = try await session.respond(
-            to: text, schema: schema, options: GenerationOptions(sampling: .greedy))
+            to: text, schema: schema,
+            options: GenerationOptions(samplingMode: .greedy, maximumResponseTokens: limit))
+        if #available(macOS 27.0, *) {
+            outputTokens.value = Int32(clamping: reply.usage.output.totalTokenCount)
+        }
         return reply.content.jsonString
     }
+    outputTokensOut.pointee = reply != nil ? outputTokens.value : -1
+    return reply
 }
 
 /// The most recently prewarmed session, kept so the system has a reason to keep

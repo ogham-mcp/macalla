@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-meeting-keep-audio-set"
+description = "Enables the meeting_keep_audio_set command without any pre-configured scope."
+commands.allow = ["meeting_keep_audio_set"]
+
+[[permission]]
+identifier = "deny-meeting-keep-audio-set"
+description = "Denies the meeting_keep_audio_set command without any pre-configured scope."
+commands.deny = ["meeting_keep_audio_set"]

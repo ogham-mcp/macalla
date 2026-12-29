@@ -18,7 +18,7 @@ pub(crate) const HEADING: &str = "Translation";
 
 /// The translation card's one sentence.
 pub(crate) const ABOUT: &str = "Make a copy of this transcript in another language, translated \
-                                on this Mac. The original stays as it is.";
+                                on this computer. The original stays as it is.";
 
 /// The label beside the choice of language.
 pub(crate) const INTO: &str = "Translate into";
@@ -96,3 +96,14 @@ pub(crate) const NOTHING_TO_COPY: &str = "There is no translation to copy.";
 
 /// The translation's thread could not be started.
 pub(crate) const COULD_NOT_START: &str = "Could not start the translation. Try again.";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_card_shown_on_windows_too_says_this_computer() {
+        assert!(ABOUT.contains("this computer"), "{ABOUT}");
+        assert!(!ABOUT.contains("this Mac"), "{ABOUT}");
+    }
+}

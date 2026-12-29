@@ -29,8 +29,13 @@ export const overlayWords = {
   loadingReload: "Loading {engine} again. Start speaking when this says Listening.",
 } as const;
 
-/** The top row once the text was pasted without the Enhancement it waited for. */
+/** The top row once the text was pasted without the Enhancement it waited
+ * for: the refusal the dictation thread worded, when there was one, or this
+ * file's own sentence. */
 export function missedSentence(missed: EnhancementMissed): string {
+  if (missed.notice !== null) {
+    return missed.notice;
+  }
   return missed.in_history
     ? overlayWords.pastedWithoutEnhancementStillComing
     : overlayWords.pastedWithoutEnhancement;

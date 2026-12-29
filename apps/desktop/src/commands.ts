@@ -100,13 +100,16 @@ export interface Enhancing {
  * `dictation-enhancement-missed` event: the text was pasted without the
  * Enhancement it waited for. `in_history` is whether an enhanced text is
  * still on its way: if that request finishes, it replaces the text in History;
- * it can still time out or fail.
+ * it can still time out or fail. `notice` is the whole sentence to show
+ * instead when the provider refused the key, the account or its credit,
+ * already worded by the Rust catalogue (`cloud_words.rs`); null otherwise.
  */
 export interface EnhancementMissed {
   reason: "out-of-time" | "failed";
   with: EnhancingKind;
   provider: string | null;
   in_history: boolean;
+  notice: string | null;
 }
 
 /**
@@ -160,6 +163,78 @@ export function dictationCancel(): Promise<void> {
  */
 export function dictationFinish(): Promise<void> {
   return invoke("dictation_finish");
+}
+
+/** Mirrors `src-tauri::onboarding::SpeechStepView`: the checklist's speech
+ * model step. Every string is Rust's wording. */
+export interface SpeechStepView {
+  heading: string;
+  question: string;
+  /** The platform default's engine id, proposed until something is chosen. */
+  proposed: string;
+  proposal: string | null;
+  use_proposed: string;
+  choose_another: string;
+  use_label: string;
+  download_label: string;
+  /** A stored engine choice, or one waiting on its download. */
+  decided: boolean;
+  /** The engine id chosen while its model downloads. */
+  pending: string | null;
+  pending_line: string | null;
+}
+
+/** Mirrors `src-tauri::onboarding::MeetingsStepView`. */
+export interface MeetingsStepView {
+  model: string;
+  heading: string;
+  about: string;
+  size: string;
+  skipped: boolean;
+  skip: string;
+  skipped_line: string;
+  download_label: string;
+  retry_label: string;
+}
+
+/** Mirrors `src-tauri::onboarding::OnboardingModelsView`. */
+export interface OnboardingModelsView {
+  speech: SpeechStepView;
+  /** `null` where the Meetings step is not shown. */
+  meetings: MeetingsStepView | null;
+}
+
+/** Mirrors `src-tauri::onboarding::SeparationVerdictView`. */
+export interface SeparationVerdictView {
+  live: "fits" | "too-slow" | "check-failed";
+  line: string;
+}
+
+/** The checklist's speech model and Meetings steps. */
+export function onboardingModels(): Promise<OnboardingModelsView> {
+  return invoke("onboarding_models");
+}
+
+/** Choose a local engine from the checklist: at once if it can dictate,
+ * otherwise once its download, started here, lands. */
+export function engineChooseWhenReady(id: string): Promise<void> {
+  return invoke("engine_choose_when_ready", { id });
+}
+
+/** The speaker separation model's speed check, once the model is here. */
+export function separationVerdict(): Promise<SeparationVerdictView | null> {
+  return invoke("separation_verdict");
+}
+
+/** The Meetings step is showing: Rust starts the download on the first
+ * showing ever only, and says whether it did. */
+export function separationOffer(): Promise<boolean> {
+  return invoke("separation_offer");
+}
+
+/** Skip the Meetings step's download, or take the skip back. */
+export function separationSkip(skipped: boolean): Promise<void> {
+  return invoke("separation_skip", { skipped });
 }
 
 /** The onboarding checklist: what still stands between the user and dictating. */
@@ -274,8 +349,72 @@ export function launchAtLogin(): Promise<LaunchAtLogin> {
   return invoke("launch_at_login");
 }
 
+/** One page in the main window's sidebar: its id, which the tray's
+ * `navigate` event also uses, its title, and the line under the title. */
+export interface SidebarPage {
+  id: string;
+  label: string;
+  lede: string;
+}
+
+/** A group of sidebar pages under a small heading. */
+export interface SidebarGroup {
+  heading: string;
+  pages: SidebarPage[];
+}
+
+/** The sidebar's groups and pages, top to bottom, with their words. */
+export function sidebar(): Promise<SidebarGroup[]> {
+  return invoke("sidebar");
+}
+
 export function launchAtLoginSet(on: boolean): Promise<void> {
   return invoke("launch_at_login_set", { on });
+}
+
+/** Mirrors `src-tauri::meeting_copy::CardView`: the Markdown copy card. */
+export interface MarkdownCopy {
+  heading: string;
+  about: string;
+  on_label: string;
+  on: boolean;
+  folder: string | null;
+  /** The whole folder line: the folder chosen, or that none is. */
+  folder_line: string;
+  choose: string;
+  use_suggested: string | null;
+  transcript_label: string;
+  transcript: boolean;
+  warning: string | null;
+  synced: string | null;
+  failure: string | null;
+}
+
+export function markdownCopy(): Promise<MarkdownCopy> {
+  return invoke("markdown_copy");
+}
+
+export function markdownCopySet(on: boolean): Promise<void> {
+  return invoke("markdown_copy_set", { on });
+}
+
+/** Ask for a folder with the system's panel and keep it; null when cancelled. */
+export function markdownCopyChoose(): Promise<string | null> {
+  return invoke("markdown_copy_choose");
+}
+
+/** Make and keep the suggested folder. */
+export function markdownCopyUseSuggested(): Promise<string | null> {
+  return invoke("markdown_copy_use_suggested");
+}
+
+export function markdownCopyTranscriptSet(on: boolean): Promise<void> {
+  return invoke("markdown_copy_transcript_set", { on });
+}
+
+/** The page's offset from UTC in minutes, east positive, for the dates in a file. */
+export function markdownCopyZone(minutes: number): Promise<void> {
+  return invoke("markdown_copy_zone", { minutes });
 }
 
 /** Mirrors `src-tauri::commands::Attribution`. */
@@ -289,6 +428,8 @@ export interface Attribution {
 /** Mirrors `src-tauri::commands::About`. */
 export interface About {
   version: string;
+  /** The version as the foot of the sidebar says it. */
+  version_line: string;
   /** The short commit the build came from; `-dirty` or `unknown` possible. */
   commit: string;
   licence: string;
@@ -714,6 +855,109 @@ export interface ModelsOverview {
    * `cleanup_chosen` when a stored choice could not be fully used. `null`
    * before the dictation thread's first open. */
   in_use: OpenedStatusView | null;
+  /** The Speaker separation card: an optional download, never an engine. */
+  speaker_separation: SpeakerSeparationView;
+  /** Models Macalla no longer offers whose files are still on this
+   * computer, each a row the Transcription card offers to remove. */
+  replaced: ReplacedModelView[];
+  /** The Notes model card: a model on the person's own server for
+   * summaries, never pulled by Macalla. */
+  notes_model: NotesModelView;
+}
+
+/** Mirrors `src-tauri::commands::NotesChoiceView`. */
+export interface NotesChoiceView {
+  address: string;
+  model: string;
+}
+
+/** Mirrors `src-tauri::commands::NotesModelRowView`. */
+export interface NotesModelRowView {
+  name: string;
+  /** The tag it is pulled by; Copy sends it. */
+  tag: string;
+  /** Every exact name a server may list it under, the tag first: a listed
+   * model with one of these ids is ready, and Use sends the listed name,
+   * which is the one the server answers to. */
+  listed_as: string[];
+  /** Its size and licence, worded. */
+  detail: string;
+  /** The `ollama pull` line. */
+  command: string;
+  /** This machine is known to have less memory than this model needs when
+   * it runs here. Under a checked loopback server the row shows
+   * `words.needs_memory` and cannot be chosen; Rust refuses the choice too,
+   * for a name that resolves here as well. */
+  needs_more_memory_here: boolean;
+}
+
+/** Mirrors `src-tauri::commands::NotesWordsView`. */
+export interface NotesWordsView {
+  heading: string;
+  about: string;
+  needs_memory: string;
+  how: string;
+  address_label: string;
+  check: string;
+  copy: string;
+  copied: string;
+  check_first: string;
+  ready: string;
+  not_on_server: string;
+  use_label: string;
+  in_use: string;
+  clear: string;
+  remote: string;
+}
+
+/** Mirrors `src-tauri::commands::NotesModelView`. */
+export interface NotesModelView {
+  models: NotesModelRowView[];
+  /** The notes model summaries use now; `null` for the Enhancement choice. */
+  chosen: NotesChoiceView | null;
+  /** The sentence naming `chosen`. */
+  chosen_line: string | null;
+  /** The server address the card starts with. */
+  address: string;
+  /** The chosen server is not this machine. */
+  remote: boolean;
+  words: NotesWordsView;
+}
+
+/** Write summaries with the notes model `choice`, or with the Enhancement
+ * choice again for `null`. Dictation is not changed. */
+export function notesModelChoose(choice: NotesChoiceView | null): Promise<void> {
+  return invoke("notes_model_choose", { choice });
+}
+
+/** Put a notes model's `ollama pull` line on the clipboard. */
+export function notesModelCopy(tag: string): Promise<void> {
+  return invoke("notes_model_copy", { tag });
+}
+
+/** Mirrors `src-tauri::commands::SpeakerSeparationView`. Its download state
+ * is the {@link ModelView} with the same id as `model`. */
+export interface SpeakerSeparationView {
+  model: string;
+  name: string;
+  heading: string;
+  about: string;
+  /** Why the model is wanted, under `about`. */
+  needed: string;
+  size: string;
+}
+
+/** Mirrors `src-tauri::models::ReplacedModelView`: a replaced model's file
+ * still on this computer. While it is still the engine in use, the row
+ * offers `replacement`'s download; otherwise {@link modelRemove} of `model`. */
+export interface ReplacedModelView {
+  model: string;
+  name: string;
+  /** The id of the model that took its place. */
+  replacement: string;
+  action: "download" | "remove";
+  /** What took its place, and what is here. */
+  line: string;
 }
 
 /**
@@ -856,6 +1100,8 @@ export interface MeetingTurn {
   text: string;
   /** The turn's Edit button as a screen reader names it, worded in Rust. */
   edit_label: string;
+  /** Whether the person can say who spoke it: Others' turn, or one with no speaker. */
+  can_change_voice: boolean;
 }
 
 /** Mirrors `src-tauri::files::TidiedView`: what tidying did. */
@@ -876,8 +1122,13 @@ export interface MeetingItem {
   owner: string | null;
   /** The turn the quote was said in, by its index in the meeting's turns. */
   turn: number;
-  /** Who said it and when, worded in Rust (`meeting_words.rs`). */
+  /**
+   * Who said it and when, worded in Rust (`meeting_words.rs`); for an item
+   * from the person's notes, the words for that (`meetings_words.rs`).
+   */
   said: string;
+  /** The quote is in the person's notes, not the transcript: `turn` goes nowhere. */
+  from_notes: boolean;
 }
 
 /** Mirrors `src-tauri::files::PartView`: one part of a summary. */
@@ -889,6 +1140,8 @@ export interface MeetingPart {
   action_items: MeetingItem[];
   /** Reply lines the quote check left out. */
   dropped: number;
+  /** The notes this part was written with were cut to fit. */
+  notes_shortened: boolean;
   error: string | null;
 }
 
@@ -917,10 +1170,24 @@ export interface MeetingView {
    * may no longer match its turn. The page says so above the summary.
    */
   summary_out_of_date: boolean;
+  /**
+   * The person's notes changed after the summary was written, so it does not
+   * include them. The page says so above the summary.
+   */
+  summary_notes_changed: boolean;
   /** Why a live meeting stopped early and kept what it heard, a sentence. */
   ended_early: string | null;
   /** Why this meeting is here at launch: held from a quit, a sentence. */
   held: string | null;
+  /** Macalla closed while it recorded, so its last part may be missing. */
+  cut_short: boolean;
+  /**
+   * Why its voices were not told apart to its end, a sentence worded in Rust;
+   * `null` when they were, or there were none to tell apart.
+   */
+  voices_lost: string | null;
+  /** The meeting's id in the library, once it is kept there. */
+  library_id: number | null;
 }
 
 /**
@@ -953,6 +1220,8 @@ export interface SummaryProgress {
 export interface RunningSummary {
   /** The summary's own job, as `meetingSummarise` returned it. */
   job: number;
+  /** The meeting in the library it summarises, when it is kept there. */
+  library_id: number | null;
   elapsed_ms: number;
   /** Whether Stop was pressed. */
   stopping: boolean;
@@ -984,6 +1253,10 @@ export interface MeetingDestinations {
   summary_choice: string | null;
   /** How long a part of a summary can take, said while it runs; `null` when not measured. */
   summary_pace: string | null;
+  /** Said when the summary choice changed after the page showed it; names neither choice. */
+  summary_choice_changed: string;
+  /** Shown when no summary can be built; worded for the choice in use. */
+  summary_needs_provider: string;
 }
 
 /**
@@ -1005,6 +1278,124 @@ export function meetingSummarise(choice: string): Promise<number> {
 }
 
 /**
+ * Summarise meeting `id` in the library, sending it only while the cleanup
+ * choice is still `choice`. Ends as `meetingSummarise` does: the
+ * `meeting-summary` event carries the meeting's `library_id`.
+ */
+export function librarySummarise(id: number, choice: string): Promise<number> {
+  return invoke("library_summarise", { id, choice });
+}
+
+/**
+ * Why the last summary of meeting `id` was refused, worded in Rust, if it was
+ * and none has started since: a page that opens after `meeting-error` was
+ * sent still says it.
+ */
+export function librarySummaryError(id: number): Promise<string | null> {
+  return invoke("library_summary_error", { id });
+}
+
+/**
+ * Mirrors `src-tauri::files::ask::AnswerView`, on `meeting-answer`: what a
+ * question to a library meeting came to. Every sentence is worded in Rust.
+ * Nothing is kept: the answer is gone when the person leaves the meeting.
+ */
+export interface MeetingAnswer {
+  /** The job `libraryAsk` returned, as on the matching `ask-error`. */
+  job: number;
+  /** The question as it was sent. */
+  question: string;
+  /** The meeting that was asked. */
+  library_id: number;
+  verdict: "answered" | "not_answered" | "not_known";
+  /** Up to five, each with its quote and where it was said, as a summary's items are. */
+  points: MeetingItem[];
+  /** In place of points: the meeting does not answer, or whether it does is not known. */
+  message: string | null;
+  /** After the points, when parts of the meeting could not be asked. */
+  partial: string | null;
+  /** After the points, when some that passed the check were left out. */
+  cut: string | null;
+}
+
+/**
+ * Ask `question` of meeting `id` in the library with the summary's provider,
+ * sending it only while the cleanup choice is still `choice`, the
+ * `summary_choice` the page showed. The answer arrives as `meeting-answer`,
+ * progress as `ask-progress`, a failure or a stop as `ask-error`. Stop is
+ * `meetingCancel`.
+ */
+export function libraryAsk(id: number, question: string, choice: string): Promise<number> {
+  return invoke("library_ask", { id, question, choice });
+}
+
+/** One point of an answer across meetings: its meeting, its quote and where it was said. */
+export interface LibraryItem {
+  /** The meeting the quote was said in, for the page to open. */
+  library_id: number;
+  /** That meeting's title, as the library shows it. */
+  meeting: string;
+  text: string;
+  quote: string;
+  /** The turn in that meeting the quote was said in. */
+  turn: number;
+  /** Who said it and when. */
+  said: string;
+}
+
+/**
+ * Mirrors `src-tauri::files::ask_across::LibraryAnswerView`, on
+ * `library-answer`: what a question across a folder or every meeting came to.
+ * Every sentence is worded in Rust. Nothing is kept.
+ */
+export interface LibraryAnswer {
+  /** The job `libraryAskAcross` returned, as on the matching `ask-error`. */
+  job: number;
+  /** The question as it was sent. */
+  question: string;
+  verdict: "answered" | "not_answered" | "not_known";
+  /** Up to five, each naming its meeting. */
+  points: LibraryItem[];
+  /** In place of points: no meeting held the words, none answers, or it is not known. */
+  message: string | null;
+  /** After the points, when some meetings could not be asked. */
+  partial: string | null;
+  /** After the points, when some that passed the check were left out. */
+  cut: string | null;
+  /** One meeting read, by its title, or the lead-in to `read_meetings`. */
+  read: string | null;
+  /** The meetings read, in the order asked, each shown on its own and opened by a click. */
+  read_meetings: { library_id: number; title: string }[];
+}
+
+/**
+ * Mirrors `src-tauri::files::ask_across::LibraryErrorEvent`, on `ask-error`
+ * for a question across meetings: why there is no answer, and the meetings
+ * whose lines were sent before it failed or was stopped.
+ */
+export interface LibraryAskError extends MeetingError {
+  read: string | null;
+  read_meetings: { library_id: number; title: string }[];
+}
+
+/**
+ * Ask `question` across `folder` (the sidebar's, by name), or every meeting
+ * when it is `null`, with the summary's provider, sending only while the
+ * choice is still `choice`. The library's keyword search picks the meetings
+ * and lines sent. The answer arrives as `library-answer`, progress (one step a
+ * meeting) as `ask-progress`, a failure or a stop as `ask-error`. Stop is
+ * `meetingCancel`.
+ */
+export function libraryAskAcross(
+  folder: string | null,
+  question: string,
+  choice: string,
+  utcOffsetMinutes: number,
+): Promise<number> {
+  return invoke("library_ask_across", { folder, question, choice, utcOffsetMinutes });
+}
+
+/**
  * The system's open panel, for one file or several; their paths, or none if
  * the person cancelled. Rust opens the panel and records the chosen paths, so
  * they are ones `meeting_open_file` or `meeting_batch_start` will accept.
@@ -1013,9 +1404,12 @@ export function meetingChooseFile(): Promise<string[]> {
   return invoke("meeting_choose_file");
 }
 
-/** Stop the job running. */
-export function meetingCancel(): Promise<void> {
-  return invoke("meeting_cancel");
+/**
+ * Stop the job running. With `job`, only that job: a page that started one and
+ * is leaving stops it, and never another that took its place.
+ */
+export function meetingCancel(job?: number): Promise<void> {
+  return invoke("meeting_cancel", { job });
 }
 
 /** The meeting kept in memory, if any. */
@@ -1045,12 +1439,18 @@ export function meetingCopy(): Promise<void> {
 
 /**
  * Correct turn `index` of meeting `job` by hand; returns the meeting as kept.
- * The turn keeps its time and speaker. Refused, with a sentence, for words
- * that are all whitespace, a meeting no longer on the page, or a turn it does
- * not have.
+ * The turn keeps its time and speaker. `before` is the turn's words as the
+ * Edit box opened on them. Refused, with a sentence, for words that are all
+ * whitespace, a meeting no longer on the page, a turn it does not have, or a
+ * turn whose words are no longer `before` (the meeting was heard again).
  */
-export function meetingEditTurn(job: number, index: number, text: string): Promise<MeetingView> {
-  return invoke("meeting_edit_turn", { job, index, text });
+export function meetingEditTurn(
+  job: number,
+  index: number,
+  before: string,
+  text: string,
+): Promise<MeetingView> {
+  return invoke("meeting_edit_turn", { job, index, before, text });
 }
 
 /** Mirrors `src-tauri::macalla_core::dictionary::Offer`: what a hand correction offers to teach the dictionary. */
@@ -1094,6 +1494,12 @@ export interface LiveProgress {
   others_notice: boolean;
   /** Why the meeting hears the microphone alone, when it does. */
   microphone_only: string | null;
+  /** That speaker labels stopped, and why, once they have. */
+  separation_dropped: string | null;
+  /** That the call's sound moved to another output and was followed, once it has. */
+  call_audio_moved: string | null;
+  /** That the meeting's sound stopped being saved as it goes, and why, once it has. */
+  recording_stopped: string | null;
 }
 
 /** Mirrors `src-tauri::files::RunningLiveView`: a live meeting still running. */
@@ -1101,6 +1507,36 @@ export interface RunningLive {
   job: number;
   stopping: boolean;
   progress: LiveProgress | null;
+  /** The committed lines last sent on `live-meeting-lines`. */
+  lines: LiveLine[];
+  /** Their `LiveLines.generation`, or 0 before any were sent. */
+  generation: number;
+  /** My notes as the meeting pill last sent them. */
+  notes: string;
+}
+
+/** Mirrors `src-tauri::files::LiveLine`: one committed line of a live meeting. */
+export interface LiveLine {
+  /** `"You"`, `"Others"` as data, or `null` in a microphone-only meeting. */
+  speaker: string | null;
+  /** The voice told apart on the call's side, from 1. */
+  voice: number | null;
+  /** The speaker as the page shows them, worded in Rust. */
+  label: string | null;
+  start_ms: number;
+  text: string;
+}
+
+/**
+ * Mirrors `src-tauri::files::LiveLinesEvent`, on `live-meeting-lines`, to the
+ * meeting pill, when a live meeting's committed lines change: all of them so
+ * far.
+ */
+export interface LiveLines {
+  job: number;
+  /** Larger for lines assembled from more; an older one heard late is dropped. */
+  generation: number;
+  lines: LiveLine[];
 }
 
 /**
@@ -1109,6 +1545,8 @@ export interface RunningLive {
  */
 export interface LiveWords {
   heading: string;
+  /** Under a meeting Macalla closed on while it recorded. */
+  cut_short: string;
   about: string;
   start: string;
   stop: string;
@@ -1129,8 +1567,14 @@ export interface LiveWords {
   save: string;
   /** Below the current meeting, once it has a summary: which format keeps it too. */
   summary_gone_unless_markdown: string;
+  /** Beside the format choice when SRT is chosen: SRT leaves the person's notes out. */
+  srt_leaves_out_notes: string;
   /** Above a summary written before the transcript was corrected. */
   summary_out_of_date: string;
+  /** Above a summary written before the person's notes last changed. */
+  summary_notes_changed: string;
+  /** Above a summary written from only the start of notes that were too long. */
+  notes_shortened: string;
   /** Find in the transcript, and correcting a turn. */
   transcript: TranscriptWords;
   /** The batch card's heading, sentence and buttons. */
@@ -1246,6 +1690,115 @@ export function meetingLiveStop(): Promise<void> {
 /** The live meeting running, if any, for the page to show again when it opens. */
 export function meetingRunningLive(): Promise<RunningLive | null> {
   return invoke("meeting_running_live");
+}
+
+/**
+ * Mirrors `src-tauri::files::RecoveryView`: a meeting Macalla closed on
+ * being rebuilt at launch from its saved sound. Progress comes as
+ * `meeting-progress`, and `meeting-recovery-ended` once it is over.
+ */
+export interface RunningRecovery {
+  job: number;
+  /** What is being worked on, a sentence, where a file's name would be. */
+  name: string;
+  done: number;
+  of: number;
+}
+
+export function meetingRunningRecovery(): Promise<RunningRecovery | null> {
+  return invoke("meeting_running_recovery");
+}
+
+/**
+ * Mirrors `src-tauri::files::UnrecoveredView`: a meeting Macalla closed on
+ * that could not be rebuilt. `sentence` has `{date}` for `deletes_on_ms`.
+ */
+export interface Unrecovered {
+  id: string;
+  started_ms: number;
+  deletes_on_ms: number;
+  sentence: string;
+  delete: string;
+}
+
+export function meetingUnrecovered(): Promise<Unrecovered[]> {
+  return invoke("meeting_unrecovered");
+}
+
+export function meetingUnrecoveredDelete(id: string): Promise<boolean> {
+  return invoke("meeting_unrecovered_delete", { id });
+}
+
+/**
+ * Mirrors `src-tauri::files::PassFailedView`: what a meeting's page says
+ * about its recording. Hearing it again failed or has not run, or, while
+ * recordings are kept, the recording is kept. `sentence` has `{date}` for
+ * `deletes_on_ms` when there is one; a kept recording has none.
+ */
+export interface PassFailed {
+  deletes_on_ms: number | null;
+  /** Hearing it again failed or has not run: shown as a problem. */
+  failed: boolean;
+  sentence: string;
+  delete: string;
+}
+
+/** Library meeting `id`'s recording line; `null` when it has none. */
+export function meetingPassFailed(id: number): Promise<PassFailed | null> {
+  return invoke("meeting_pass_failed", { id });
+}
+
+/** Delete the recording of library meeting `id`'s failed pass now. */
+export function meetingPassDelete(id: number): Promise<boolean> {
+  return invoke("meeting_pass_delete", { id });
+}
+
+/** Mirrors `src-tauri::files::KeepAudioView`: the meeting recordings card. */
+export interface KeepAudio {
+  heading: string;
+  about: string;
+  label: string;
+  on: boolean;
+  /** What turning it off does, shown while it is on. */
+  off_note: string;
+}
+
+export function meetingKeepAudio(): Promise<KeepAudio> {
+  return invoke("meeting_keep_audio");
+}
+
+export function meetingKeepAudioSet(on: boolean): Promise<void> {
+  return invoke("meeting_keep_audio_set", { on });
+}
+
+/** Mirrors `src-tauri::gpu::GpuView`: the graphics card card. */
+export interface Gpu {
+  heading: string;
+  about: string;
+  label: string;
+  note: string;
+  on: boolean;
+  /** Only a build with a graphics backend to switch off shows the card. */
+  applies: boolean;
+  /** Why the switch is off when Macalla turned it off itself: given once,
+   * then null. */
+  switched_back: string | null;
+}
+
+export function gpuAllowed(): Promise<Gpu> {
+  return invoke("gpu_allowed");
+}
+
+export function gpuAllowedSet(on: boolean): Promise<void> {
+  return invoke("gpu_allowed_set", { on });
+}
+
+/**
+ * Keep My notes so far for live meeting `job`, the meeting pill's. Resolves
+ * `false`, with nothing written, when `job` is not the live meeting running.
+ */
+export function meetingLiveSetNotes(job: number, notes: string): Promise<boolean> {
+  return invoke("meeting_live_set_notes", { job, notes });
 }
 
 /** The live meeting card's words. */
@@ -1372,4 +1925,454 @@ export function meetingCopyTranslation(): Promise<void> {
 /** Save the translated copy to Downloads as `format`; returns where it went. */
 export function meetingSaveTranslation(format: string): Promise<string> {
   return invoke("meeting_save_translation", { format });
+}
+
+/** Mirrors `src-tauri::library::ListingView`: a meeting as the library lists it. */
+export interface LibraryListing {
+  id: number;
+  started_ms: number;
+  /** `null` while the meeting is still being made. */
+  ended_ms: number | null;
+  /** The meeting's own title, or the catalogue's name for an untitled one. */
+  title: string;
+  live: boolean;
+  folder: string | null;
+  /** The speakers as the page shows them, worded in Rust. */
+  people: string[];
+  has_summary: boolean;
+  /** Macalla closed while it recorded, so its last part may be missing. */
+  cut_short: boolean;
+  /** Its voices were not told apart to its end: the list marks it, its page says why. */
+  voices_lost: boolean;
+}
+
+/** Mirrors `src-tauri::library::LibraryMeetingView`: one meeting, whole. */
+export interface LibraryMeeting {
+  id: number;
+  started_ms: number;
+  ended_ms: number | null;
+  title: string;
+  live: boolean;
+  folder: string | null;
+  people: string[];
+  turns: MeetingTurn[];
+  /** The voice number of each turn, beside `turns`; `null` where none was told apart. */
+  voices: (number | null)[];
+  /** The meeting's speakers, by voice number, each with what it is shown as. */
+  speakers: LibrarySpeaker[];
+  notes: string;
+  summary: MeetingPart[] | null;
+  /** The notes now are not the notes the summary was written from. */
+  summary_out_of_date: boolean;
+  /** Who an action item can be given to, besides nobody. */
+  owner_choices: LibraryOwnerChoice[];
+  /** Macalla closed while it recorded, so its last part may be missing. */
+  cut_short: boolean;
+  /**
+   * Why its voices were not told apart to its end, a sentence worded in Rust;
+   * `null` when they were, or there were none to tell apart.
+   */
+  voices_lost: string | null;
+  /** Where an imported meeting came from, a sentence worded in Rust; `null` for every other. */
+  imported: string | null;
+  /**
+   * The meeting's transcript mark as this view was read, sent back with each
+   * change to who spoke: a meeting changed since refuses it.
+   */
+  mark: string;
+}
+
+/** Mirrors `src-tauri::library::OwnerChoiceView`: one owner an action item can be given. */
+export interface LibraryOwnerChoice {
+  /** As the summary keeps it, and as it is passed back. */
+  owner: string;
+  /** As the page shows it, worded in Rust. */
+  label: string;
+}
+
+/** Mirrors `src-tauri::library::SpeakerView`: one voice of a meeting. */
+export interface LibrarySpeaker {
+  voice: number;
+  /** Its name, else "Speaker {n}", worded in Rust. */
+  label: string;
+  /** The person has named it. */
+  named: boolean;
+}
+
+/**
+ * Mirrors `src-tauri::library::LibraryWordsView`: the Meetings page's words,
+ * and the sidebar's Start meeting button's (`meetings_words.rs`). `minutes`
+ * carries the named placeholder `{count}`, for `fill`.
+ */
+export interface LibraryWords {
+  /** How a live meeting's own speakers are named, to tell them apart. */
+  you: string;
+  others: string;
+  /** Beside a meeting cut short in the list, and on its page. */
+  cut_short_mark: string;
+  cut_short: string;
+  /** Beside a meeting in the list whose voices were not told apart. */
+  voices_lost_mark: string;
+  start: string;
+  recording: string;
+  today: string;
+  yesterday: string;
+  empty: string;
+  /** The search field's placeholder and label. */
+  search_field: string;
+  /** Under the field: what can be typed besides words. */
+  search_hint: string;
+  /** In place of the list when a search finds nothing. */
+  search_none: string;
+  /** The chip on a meeting in no folder. */
+  folder_add: string;
+  /** The folder choice's name, as a screen reader says it. */
+  folder_field: string;
+  /** The choice that takes a meeting out of its folder. */
+  folder_none: string;
+  /** The choice that asks for a folder that does not exist yet. */
+  folder_new: string;
+  /** The new folder's name box, as a screen reader says it. */
+  folder_name_field: string;
+  folder_save: string;
+  folder_cancel: string;
+  /** Under a folder's name, which heads the library showing only that folder. */
+  folder_lede: string;
+  minutes: string;
+  loading: string;
+  gone: string;
+  back: string;
+  title_field: string;
+  tab_transcript: string;
+  tab_notes: string;
+  tab_summary: string;
+  tab_ask: string;
+  ask_lede: string;
+  ask_field: string;
+  /** The most characters a question holds, as a number in text. */
+  ask_max_chars: string;
+  /** `{provider}`. */
+  ask_with: string;
+  ask_needs_provider: string;
+  ask_suggest_decided: string;
+  ask_suggest_agreed: string;
+  ask_suggest_open: string;
+  ask_suggest_dates: string;
+  asking: string;
+  /** Under an answer with points. */
+  ask_quotes: string;
+  /** `{provider}`, `{part}` and `{of}`. */
+  asking_part: string;
+  ask_library_heading: string;
+  ask_library_lede: string;
+  /** `{folder}` and `{count}`; the library's lede has `{count}` too. */
+  ask_folder_lede: string;
+  /** The most meetings a question is sent, as the data for `{count}`. */
+  ask_max_meetings: string;
+  /** `{meeting}`, `{quote}` and `{said}`. */
+  ask_library_point_source: string;
+  /** `{provider}`, `{meeting}` and `{of}`. */
+  asking_meeting: string;
+  /** `{question}`: a question waiting for the one being answered. */
+  ask_next: string;
+  /** `{meeting}`. */
+  ask_read_one: string;
+  no_transcript: string;
+  notes_field: string;
+  no_summary: string;
+  summarise: string;
+  /** `{provider}`. */
+  summarise_with: string;
+  summarising: string;
+  summarising_part: string;
+  summary_stop: string;
+  follow_up: string;
+  follow_up_lede: string;
+  follow_up_none: string;
+  follow_up_field: string;
+  none: string;
+  /** Above a summary written before the person's notes last changed. */
+  summary_notes_changed: string;
+  /** Above a summary written from only the start of notes that were too long. */
+  notes_shortened: string;
+  summary_quotes: string;
+  key_points: string;
+  decisions: string;
+  action_items: string;
+  copy: string;
+  copied: string;
+  delete: string;
+  delete_ask: string;
+  delete_confirm: string;
+  delete_keep: string;
+  /** Whole days the Trash keeps a meeting: the data for `{days}`. */
+  trash_days: string;
+  trash: string;
+  /** `{days}`. */
+  trash_lede: string;
+  trash_empty: string;
+  trash_left_one: string;
+  /** `{days}`. */
+  trash_left_many: string;
+  trash_left_none: string;
+  trash_restore: string;
+  trash_delete_now: string;
+  trash_delete_ask: string;
+  trash_delete_confirm: string;
+  trash_empty_button: string;
+  trash_empty_ask: string;
+  trash_empty_confirm: string;
+  finish: string;
+  discard: string;
+  starting: string;
+  stopping: string;
+  speaker_edit: string;
+  speaker_name_field: string;
+  speaker_rename: string;
+  speaker_cancel: string;
+  speakers_hint: string;
+  speaker_editing_hint: string;
+  line_speaker: string;
+  line_speaker_field: string;
+  new_speaker: string;
+  /** The owner choice's name, as a screen reader says it. */
+  owner_field: string;
+  /** The owner choice for nobody. */
+  owner_none: string;
+  /** The Import card: its heading, its sentence and its button. */
+  import_heading: string;
+  import_lede: string;
+  import_button: string;
+  /** Where an imported meeting's summary goes: `{provider}`. */
+  import_summary_with: string;
+  /** Said instead when no summary provider is chosen. */
+  import_no_summary: string;
+}
+
+/** Mirrors `src-tauri::library::SeparationOfferView`. */
+export interface SeparationOffer {
+  /** The model's catalogue id: its state and progress are the models list's. */
+  model: string;
+  text: string;
+  download: string;
+}
+
+/** The offer to download the speaker separation model, or `null` where there is none to make. */
+export function librarySeparationOffer(): Promise<SeparationOffer | null> {
+  return invoke("library_separation_offer");
+}
+
+/** The Meetings page's words. */
+export function libraryWords(): Promise<LibraryWords> {
+  return invoke("library_words");
+}
+
+/** Every meeting kept, newest first. */
+export function libraryList(): Promise<LibraryListing[]> {
+  return invoke("library_list");
+}
+
+/**
+ * The meetings a search finds, newest first, as `libraryList` gives them.
+ * `utcOffsetMinutes` is the person's, east of UTC, for `before:` and `after:`.
+ */
+export function librarySearch(query: string, utcOffsetMinutes: number): Promise<LibraryListing[]> {
+  return invoke("library_search", { query, utcOffsetMinutes });
+}
+
+/** One meeting, whole; `null` when it is no longer kept. */
+export function libraryMeeting(id: number): Promise<LibraryMeeting | null> {
+  return invoke("library_meeting", { id });
+}
+
+/** Rename a meeting; a blank title gives it back its default one. */
+export function libraryRename(id: number, title: string): Promise<boolean> {
+  return invoke("library_rename", { id, title });
+}
+
+/** The folders there are, sorted without regard to case. */
+export function libraryFolders(): Promise<string[]> {
+  return invoke("library_folders");
+}
+
+/**
+ * Move a meeting into a folder, or out of its folder with `null` or a blank
+ * name. A name that matches a folder in any case joins that folder.
+ */
+export function librarySetFolder(id: number, folder: string | null): Promise<boolean> {
+  return invoke("library_set_folder", { id, folder });
+}
+
+/** Keep what the person typed in My notes. */
+export function librarySetNotes(id: number, notes: string): Promise<boolean> {
+  return invoke("library_set_notes", { id, notes });
+}
+
+/**
+ * Name speaker `voice` of a meeting; a blank name gives back its number, and a
+ * name another speaker has merges the two. Says what happened, as a sentence
+ * worded in Rust; `null` when the meeting is gone.
+ */
+export function libraryNameSpeaker(
+  id: number,
+  voice: number,
+  name: string,
+  mark: string,
+): Promise<string | null> {
+  return invoke("library_name_speaker", { id, voice, name, mark });
+}
+
+/**
+ * Change who said line `line`, shown saying `before`: speaker `voice`, or
+ * Others with `null`. Refused when the line no longer says `before`.
+ */
+export function librarySetLineSpeaker(
+  id: number,
+  line: number,
+  before: string,
+  voice: number | null,
+  mark: string,
+): Promise<boolean> {
+  return invoke("library_set_line_speaker", { id, line, before, voice, mark });
+}
+
+/**
+ * Give line `line`, shown saying `before`, a speaker of its own: the next
+ * number after the highest. Refused when the line no longer says `before`.
+ */
+export function librarySetLineNewSpeaker(
+  id: number,
+  line: number,
+  before: string,
+  mark: string,
+): Promise<boolean> {
+  return invoke("library_set_line_new_speaker", { id, line, before, mark });
+}
+
+/** Move a meeting to the Trash, where it stays until the Trash's term is up. */
+export function libraryDelete(id: number): Promise<void> {
+  return invoke("library_delete", { id });
+}
+
+/** Mirrors `src-tauri::library::TrashedView`: a meeting in the Trash. */
+export interface LibraryTrashed {
+  id: number;
+  started_ms: number;
+  title: string;
+  /** Whole days before it is erased; the page picks the sentence. */
+  days_left: number;
+}
+
+/** The Trash, most recently deleted first. */
+export function libraryTrash(): Promise<LibraryTrashed[]> {
+  return invoke("library_trash");
+}
+
+/** Bring a meeting back from the Trash; `false` when it is not there. */
+export function libraryRestore(id: number): Promise<boolean> {
+  return invoke("library_restore", { id });
+}
+
+/** Erase one meeting for good. */
+export function libraryDeleteForever(id: number): Promise<void> {
+  return invoke("library_delete_forever", { id });
+}
+
+/** Erase everything in the Trash for good. */
+export function libraryEmptyTrash(): Promise<void> {
+  return invoke("library_empty_trash");
+}
+
+/**
+ * Give action item `item` of summary part `part` an owner, one of the
+ * meeting's `owner_choices`, or nobody with `null`. `quote` is the item's
+ * quote as shown, so a summary written again since is refused and not
+ * changed. `false` when the meeting is no longer kept; a refusal rejects
+ * with one sentence.
+ */
+export function librarySetActionOwner(
+  id: number,
+  part: number,
+  item: number,
+  quote: string,
+  owner: string | null,
+): Promise<boolean> {
+  return invoke("library_set_action_owner", { id, part, item, quote, owner });
+}
+
+/** Mirrors `src-tauri::library::ImportView`: what importing a transcript came to. */
+export interface LibraryImport {
+  /** The meeting: the one just kept, or the one that already had the file. */
+  id: number;
+  /** Kept just now, so the page starts its summary; `false` when it was there already. */
+  kept: boolean;
+  /** What the page says under the button, worded in Rust. */
+  notice: string | null;
+}
+
+/**
+ * Choose an Otter transcript in the system's file panel and import it as a
+ * meeting; `null` if the person cancelled. Rust opens the panel, so only a
+ * file the person chose is read.
+ */
+export function libraryImportTranscript(): Promise<LibraryImport | null> {
+  return invoke("library_import_transcript");
+}
+
+/** Put a kept meeting's transcript on the clipboard, as text. */
+export function libraryCopy(id: number): Promise<void> {
+  return invoke("library_copy", { id });
+}
+
+/**
+ * The draft follow-up for a kept meeting, made from its kept decisions and
+ * actions and worded in Rust, or `null` when it has none (or the meeting is
+ * gone). Rebuilt from the stored summary on every call.
+ */
+export function libraryFollowUp(id: number): Promise<string | null> {
+  return invoke("library_follow_up", { id });
+}
+
+/** Put a kept meeting's follow-up draft on the clipboard. */
+export function libraryCopyFollowUp(id: number): Promise<void> {
+  return invoke("library_copy_follow_up", { id });
+}
+
+/** Mirrors `src-tauri::pill::PillWordsView`: the meeting pill's words. */
+export interface PillWords {
+  you: string;
+  others: string;
+  /** The open panel's accessible name. */
+  recording: string;
+  finish: string;
+  /** The My notes field's label. */
+  notes: string;
+  notes_placeholder: string;
+  /** The collapsed pill's accessible name and tooltip. */
+  show_transcript: string;
+  /** The open panel's close button's. */
+  hide_transcript: string;
+}
+
+/** The meeting pill's words. */
+export function pillWords(): Promise<PillWords> {
+  return invoke("pill_words");
+}
+
+/** Open the meeting pill's panel in place; `pill-open` follows. */
+export function pillOpen(): Promise<void> {
+  return invoke("pill_open");
+}
+
+/** Collapse the meeting pill's panel; `pill-open` follows. */
+export function pillCollapse(): Promise<void> {
+  return invoke("pill_collapse");
+}
+
+/**
+ * Move the collapsed pill along its edge, `dy` points from where the drag
+ * began; `done` on release, which remembers the height on this screen.
+ */
+export function pillDrag(dy: number, done: boolean): Promise<void> {
+  return invoke("pill_drag", { dy, done });
 }

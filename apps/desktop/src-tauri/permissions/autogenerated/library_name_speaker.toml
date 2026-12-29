@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-library-name-speaker"
+description = "Enables the library_name_speaker command without any pre-configured scope."
+commands.allow = ["library_name_speaker"]
+
+[[permission]]
+identifier = "deny-library-name-speaker"
+description = "Denies the library_name_speaker command without any pre-configured scope."
+commands.deny = ["library_name_speaker"]

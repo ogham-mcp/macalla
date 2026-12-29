@@ -1,0 +1,289 @@
+/* SPDX-License-Identifier: MIT */
+
+/* The meeting pill. Unlike the dictation overlay, which is always
+   dark, the pill follows the OS theme: it sits beside the person's work for
+   a whole call. Tokens are declared here and not borrowed from styles.css,
+   because this page does not load it. */
+:root {
+  --pill-bg: #ffffff;
+  --pill-border: #d6d6d6;
+  --pill-text: #1a1a1a;
+  --pill-muted: #6b6b6b;
+  --pill-field: #f5f5f5;
+  --pill-record: #d93a2f;  /* 4.5:1 against the white pill */
+  --pill-accent: #12796c;  /* the brand teal, darkened for a light ground: 5.28:1 */
+  --pill-on-accent: #ffffff;
+  --pill-button: #ececec;
+  --pill-button-hover: #dedede;
+  --pill-notice: #8a5a00;
+  --pill-shadow: 0 6px 24px rgba(0, 0, 0, 0.18), 0 1px 3px rgba(0, 0, 0, 0.12);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --pill-bg: #2a2a2a;
+    --pill-border: #454545;
+    --pill-text: #f0f0f0;
+    --pill-muted: #a0a0a0;
+    --pill-field: #1e1e1e;
+    --pill-record: #ff6961;
+    --pill-accent: #2bb5a0;
+    --pill-on-accent: #0f1f1c;
+    --pill-button: #3a3a3c;
+    --pill-button-hover: #48484a;
+    --pill-notice: #ffb340;
+    --pill-shadow: 0 6px 24px rgba(0, 0, 0, 0.5), 0 1px 3px rgba(0, 0, 0, 0.4);
+  }
+}
+
+.pill-body {
+  margin: 0;
+  background: transparent;
+  color: var(--pill-text);
+  font-family:
+    -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  font-size: 13px;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+/* In the app the page is the window, and the window is the pill's or the
+   panel's shape: Rust rounds its corners and gives it its shadow. */
+.pill-body.in-window {
+  overflow: hidden;
+  background: var(--pill-bg);
+}
+
+.in-window .pill,
+.in-window .panel {
+  width: 100vw;
+  height: 100vh;
+  box-shadow: none;
+}
+
+.in-window .pill {
+  justify-content: center;
+}
+
+/* ---- Collapsed: a recording dot and the elapsed time. ---- */
+.pill {
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 28px;
+  padding: 0 12px;
+  border: 1px solid var(--pill-border);
+  border-radius: 14px;
+  background: var(--pill-bg);
+  color: var(--pill-text);
+  font: inherit;
+  box-shadow: var(--pill-shadow);
+  cursor: default;
+  white-space: nowrap;
+}
+
+.pill:focus-visible,
+.panel-button:focus-visible,
+.panel-close:focus-visible {
+  outline: 2px solid var(--pill-accent);
+  outline-offset: 2px;
+}
+
+.pill-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--pill-record);
+  animation: pill-pulse 1.4s infinite;
+}
+
+@keyframes pill-pulse {
+  50% {
+    opacity: 0.25;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pill-dot {
+    animation: none;
+  }
+}
+
+.pill-time {
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---- Open: the panel. ---- */
+.panel {
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 360px;
+  height: 440px;
+  padding: 10px 12px 12px;
+  border: 1px solid var(--pill-border);
+  border-radius: 12px;
+  background: var(--pill-bg);
+  box-shadow: var(--pill-shadow);
+}
+
+.panel:focus {
+  outline: none;
+}
+
+.panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.panel-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.panel-buttons {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.panel-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 10px;
+  border: none;
+  border-radius: 6px;
+  background: var(--pill-button);
+  color: var(--pill-text);
+  font: inherit;
+  cursor: default;
+}
+
+.panel-button:hover:not(:disabled) {
+  background: var(--pill-button-hover);
+}
+
+.panel-button:disabled {
+  opacity: 0.6;
+}
+
+.panel-button.primary {
+  background: var(--pill-accent);
+  color: var(--pill-on-accent);
+}
+
+.panel-button.primary:hover:not(:disabled) {
+  background: var(--pill-accent);
+  filter: brightness(1.08);
+}
+
+.panel-close {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--pill-muted);
+  cursor: default;
+}
+
+.panel-close:hover {
+  background: var(--pill-button);
+  color: var(--pill-text);
+}
+
+.panel-notice {
+  margin: 0;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--pill-field);
+  color: var(--pill-notice);
+  font-size: 12px;
+  line-height: 1.35;
+}
+
+.transcript {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+/* Lines start under the header; a long call scrolls, and pillView.tsx keeps
+   the newest line in view while the person has not scrolled up. */
+.line {
+  flex: none;  /* a long call scrolls; a line never shrinks to fit */
+  margin: 0;
+  line-height: 1.4;
+}
+
+.line .who {
+  display: block;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--pill-muted);
+}
+
+/* The line still being heard: lighter, and a caret that blinks. */
+.line.partial {
+  color: var(--pill-muted);
+}
+
+.line.partial::after {
+  content: "";
+  display: inline-block;
+  width: 1px;
+  height: 1em;
+  margin-left: 2px;
+  vertical-align: text-bottom;
+  background: currentColor;
+}
+
+.notes {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.notes-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--pill-muted);
+}
+
+.notes textarea {
+  resize: none;
+  padding: 6px 8px;
+  border: 1px solid var(--pill-border);
+  border-radius: 6px;
+  background: var(--pill-field);
+  color: var(--pill-text);
+  font: inherit;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.notes textarea:disabled {
+  color: var(--pill-muted);
+  cursor: default;
+}
+
+.notes textarea:focus-visible {
+  outline: 2px solid var(--pill-accent);
+  outline-offset: 0;
+}

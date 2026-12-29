@@ -77,6 +77,16 @@
 /// odd" is three words even though matching splits "isn't" into two pieces.
 pub const MIN_QUOTE_WORDS: usize = 4;
 
+/// The fewest words a quote may have and still vouch for a point when it is
+/// checked against the person's own notes.
+///
+/// Notes are short fragments ("send the invoice"), so a quote taken from them
+/// is often under [`MIN_QUOTE_WORDS`]. The notes are the person's own and
+/// small, so a shorter run pins a point well enough there. It applies only to
+/// a quote found in the notes; a quote of fewer than [`MIN_QUOTE_WORDS`] words
+/// is never accepted as a transcript quote.
+pub const MIN_NOTES_QUOTE_WORDS: usize = 3;
+
 /// A point that passed the guard.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SummaryPoint {
@@ -138,13 +148,7 @@ pub fn guard_summary_labelled(transcript: &str, labels: &[String], reply: &str) 
     let mut guarded = GuardedSummary::default();
 
     for line in reply.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        let checked = match split_quote(line) {
-            Some((point, quote)) => {
-                check_point(&transcript_pieces, labels, &clean_point(point), quote)
-            }
-            None => Err(DropReason::NoQuote),
-        };
-        match checked {
+        match check_line(&transcript_pieces, labels, line, MIN_QUOTE_WORDS) {
             Ok(point) => guarded.kept.push(point),
             Err(reason) => guarded.dropped.push(DroppedPoint {
                 line: line.to_string(),
@@ -154,6 +158,26 @@ pub fn guard_summary_labelled(transcript: &str, labels: &[String], reply: &str) 
     }
 
     guarded
+}
+
+/// [`check_point`] for one reply line: its text and quote are read from the
+/// line's quote marks, and the quote needs at least `min_words` words.
+pub(crate) fn check_line(
+    transcript_pieces: &[String],
+    labels: &[String],
+    line: &str,
+    min_words: usize,
+) -> Result<SummaryPoint, DropReason> {
+    match split_quote(line) {
+        Some((point, quote)) => check_quote(
+            transcript_pieces,
+            labels,
+            &clean_point(point),
+            quote,
+            min_words,
+        ),
+        None => Err(DropReason::NoQuote),
+    }
 }
 
 /// The rule every point passes, whether it came as a line of a reply or as a
@@ -173,11 +197,22 @@ pub(crate) fn check_point(
     text: &str,
     quote: &str,
 ) -> Result<SummaryPoint, DropReason> {
+    check_quote(transcript_pieces, labels, text, quote, MIN_QUOTE_WORDS)
+}
+
+/// [`check_point`] with its minimum word count given.
+pub(crate) fn check_quote(
+    transcript_pieces: &[String],
+    labels: &[String],
+    text: &str,
+    quote: &str,
+    min_words: usize,
+) -> Result<SummaryPoint, DropReason> {
     let quote = without_label(quote.trim(), labels).trim();
     let quote_pieces = pieces(quote);
     if quote_pieces.is_empty() {
         Err(DropReason::NoQuote)
-    } else if written_word_count(quote) < MIN_QUOTE_WORDS {
+    } else if written_word_count(quote) < min_words {
         Err(DropReason::TooShort)
     } else {
         let at = find_run(transcript_pieces, &quote_pieces).ok_or(DropReason::NotFound)?;

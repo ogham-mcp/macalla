@@ -24,6 +24,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod ask;
+mod at_exit;
 mod stop_signals;
 mod translate;
 mod watch;
@@ -67,6 +69,9 @@ struct Cli {
     /// data directory (~/Library/Application Support/Macalla/models on macOS).
     #[arg(long, global = true)]
     models_dir: Option<PathBuf>,
+
+    #[arg(long, global = true, help = words::GPU_HELP)]
+    gpu: bool,
 
     #[command(subcommand)]
     command: Command,
@@ -200,40 +205,42 @@ enum Command {
     /// Summarise a meeting transcript: key points, decisions and action items,
     /// every one quoting the transcript.
     ///
-    /// Takes a WebVTT file, which keeps its speakers, or plain text, which has
-    /// none. The transcript goes to one provider: Apple Intelligence on this
-    /// Mac when no flag names another, a server with --endpoint, Anthropic
-    /// with --anthropic, or a pool of cloud models with --pool. Where it goes
-    /// is printed before anything is sent.
+    /// Takes a WebVTT or SRT file, which keeps its speakers, or plain text,
+    /// which has none. The transcript goes to one provider: Apple Intelligence
+    /// on this Mac when no flag names another, a server with --endpoint,
+    /// Anthropic with --anthropic, or a pool of cloud models with --pool.
+    /// Where it goes is printed before anything is sent.
     #[command(name = SUMMARISE_COMMAND, visible_alias = SUMMARISE_ALIAS)]
     Summarise {
         /// The transcript file.
         path: PathBuf,
-        /// A server, for example http://localhost:11434, or its API root.
-        #[arg(long, requires = "model", conflicts_with_all = ["anthropic", "pool"])]
-        endpoint: Option<String>,
-        /// Anthropic's Messages API. Needs --model. Without --key-env, reads
-        /// the stored `anthropic` key.
-        #[arg(long, requires = "model", conflicts_with = "pool")]
-        anthropic: bool,
-        /// The model as the server or Anthropic names it.
-        #[arg(long, conflicts_with = "pool")]
-        model: Option<String>,
-        /// The environment variable holding the API key, instead of the
-        /// keychain.
-        #[arg(long, conflicts_with_all = ["key_provider", "pool"])]
-        key_env: Option<String>,
-        /// --endpoint only: a provider id from `macalla key list` whose stored
-        /// key to send.
-        #[arg(long, requires = "endpoint")]
-        key_provider: Option<String>,
-        /// A cloud model in a pool, as provider:model, for example
-        /// openai:gpt-5.6-luna. Repeat it; the first is asked first and the
-        /// next takes over when one fails. Keys come from `macalla key set`.
-        #[arg(long, value_name = "PROVIDER:MODEL")]
-        pool: Vec<String>,
+        #[command(flatten)]
+        provider: ProviderFlags,
+        /// A file of your own notes on the meeting, plain text. They go to the
+        /// same provider as the transcript, with every part, and an item may
+        /// quote them instead of the transcript; such an item is marked. Notes
+        /// over 1,500 characters are cut at a word, and the cut is said.
+        #[arg(long, value_name = "FILE")]
+        notes: Option<PathBuf>,
         /// Print the summary as JSON.
         #[arg(long)]
+        json: bool,
+        /// After the summary, print a draft follow-up message made from its
+        /// kept decisions and action items. No model is asked: it is the
+        /// summary's own items in a fixed layout, to copy and edit. Not
+        /// with --json.
+        #[arg(long, conflicts_with = "json")]
+        follow_up: bool,
+    },
+    #[command(about = words::ASK_ABOUT, long_about = words::ASK_LONG_ABOUT)]
+    Ask {
+        #[arg(help = words::ASK_PATH_HELP)]
+        path: PathBuf,
+        #[arg(help = words::ASK_QUESTION_HELP)]
+        question: String,
+        #[command(flatten)]
+        provider: ProviderFlags,
+        #[arg(long, help = words::ASK_JSON_HELP)]
         json: bool,
     },
     /// Record a meeting from the microphone until Enter, Ctrl-C or SIGTERM,
@@ -258,8 +265,8 @@ enum Command {
     /// rest use ffmpeg from the PATH; on macOS the system decoder covers the
     /// common ones without it.
     ///
-    /// Every input is read as audio. A .vtt or .txt transcript is not read as
-    /// a transcript here, as the desktop app's Files page reads one.
+    /// Every input is read as audio. A .vtt, .srt or .txt transcript is not
+    /// read as a transcript here, as the desktop app's Files page reads one.
     ///
     /// One file is printed. Several need --out-dir: each is transcribed in
     /// turn on the one engine and written there as it finishes, one file per
@@ -408,11 +415,39 @@ enum ModelsAction {
     Import { id: String, path: PathBuf },
 }
 
-fn main() -> Result<()> {
+fn main() -> std::process::ExitCode {
+    // First, so a panic's unwind still lets go of the separator, after
+    // everything `run` left behind.
+    let separator = at_exit::ReleaseSeparator::new();
+    let outcome = run_main();
+    // As Rust prints the error of a `main` that returns one.
+    if let Err(error) = &outcome {
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), "Error: {error:?}");
+    }
+    // Only once the outcome is known, so the code below stays right.
+    let released = separator.release();
+    let ending = at_exit::ending(outcome.is_ok(), released);
+    #[cfg(unix)]
+    if ending.immediately {
+        at_exit::end_now(ending.code);
+    }
+    // Windows exits the usual way: see `at_exit::end_now`.
+    #[cfg(not(unix))]
+    let _ = ending.immediately;
+    std::process::ExitCode::from(ending.code)
+}
+
+fn run_main() -> Result<()> {
     let cli = Cli::parse();
     if let Some(dir) = &cli.models_dir {
         // The store reads this once per look; set before anything asks.
         std::env::set_var(macalla_engines::models::DIR_ENV, dir);
+    }
+
+    // Before any model can load: the runtime fixes its backends at the first.
+    if cli.gpu {
+        macalla_engines::set_gpu_allowed(true);
     }
 
     // Logs on stderr, never stdout: stdout is the transcript, the JSON, the
@@ -493,24 +528,26 @@ fn run(cli: Cli, language: String) -> Result<()> {
         }
         Command::Summarise {
             path,
-            endpoint,
-            anthropic,
-            model,
-            key_env,
-            key_provider,
-            pool,
+            provider,
+            notes,
             json,
+            follow_up,
         } => {
-            let choices = summary_choices(SummaryFlags {
-                endpoint: endpoint.as_deref(),
-                anthropic: *anthropic,
-                model: model.as_deref(),
-                key_env: key_env.as_deref(),
-                key_provider: key_provider.as_deref(),
-                pool,
-            })?;
-            summarise_file(path, &choices, *json)
+            let choices = summary_choices(provider.flags())?;
+            summarise_file(
+                path,
+                &read_notes(notes.as_deref())?,
+                &choices,
+                *json,
+                *follow_up,
+            )
         }
+        Command::Ask {
+            path,
+            question,
+            provider,
+            json,
+        } => ask::ask_file(path, question, &summary_choices(provider.flags())?, *json),
         Command::History {
             history,
             limit,
@@ -637,6 +674,7 @@ fn open_history(opts: ListenOptions<'_>) -> Result<Option<SqliteHistory>> {
     };
     let mut store = SqliteHistory::open(path)
         .with_context(|| format!("opening the history at {}", path.display()))?;
+    macalla_session::learned::load(&store);
     purge_history(&mut store, macalla_core::history::Moment::Launch);
     Ok(Some(store))
 }
@@ -670,8 +708,9 @@ fn remember(store: &mut Option<SqliteHistory>, dictation: &Dictation, engine: &s
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
     let entry = macalla_session::history::entry_from(dictation, engine, ts_ms);
-    // The core's gate, so a file set to "off" is never written to.
+    // The core's gate: no dictation text is written to a file set to "off".
     macalla_core::history::record_if_kept(store, entry).context("recording the dictation")?;
+    macalla_session::learned::save(store);
     purge_history(store, macalla_core::history::Moment::AfterDictation);
     Ok(())
 }
@@ -945,7 +984,15 @@ fn list_history(path: &Path, limit: usize, keep: Option<&str>) -> Result<()> {
 /// from its settings.
 fn config(cli: &Cli, language: &str, device: Option<&str>, timeout: Option<u64>) -> Config {
     Config {
-        engine: cli.engine.clone(),
+        // An engine whose model the catalogue replaced keeps running while
+        // its file is here and its replacement's is not, and runs as the
+        // replacement once that is downloaded, so a script naming the old
+        // one keeps working.
+        engine: engine_flag(
+            cli.engine.as_deref(),
+            &macalla_engines::models::Store::shared(),
+            macalla_engines::models::REPLACED,
+        ),
         cloud: None,
         language: language.to_string(),
         dictionary: cli.dictionary.clone(),
@@ -1028,10 +1075,12 @@ fn print_timing(dictation: &Dictation) {
         .tier1_ms
         .map_or(String::new(), |v| format!(" | cleanup wait {v:.0} ms"));
     eprintln!(
-        "  audio {:.1}s | overruns {} | device warnings {} | device {} | engine {} | \
-         vad {} | release->final {}{cloud} | pipeline {}{cleanup} | release->text {:.0} ms",
+        "  audio {:.1}s | overruns {} | skipped {} frames | device warnings {} | device {} | \
+         engine {} | vad {} | release->final {}{cloud} | pipeline {}{cleanup} | \
+         release->text {:.0} ms",
         t.audio_ms as f64 / 1000.0,
         t.overruns,
+        t.skipped,
         dictation.stream_warnings,
         ms(t.open_ms),
         ms(t.engine_ms),
@@ -1336,18 +1385,75 @@ fn ask_for_missing() -> usize {
     asked
 }
 
-fn models(action: &ModelsAction) -> Result<()> {
-    use macalla_engines::models::{self, ModelStatus, Progress, Store};
-    let store = Store::shared();
-    let spec_for = |id: &str| {
-        models::find(id).ok_or_else(|| {
+/// The engine `--engine` names, read by what `store` holds: see
+/// `macalla_engines::models::current_engine_in`. `replaced` is the table it
+/// reads, [`macalla_engines::models::REPLACED`] outside a test.
+fn engine_flag(
+    id: Option<&str>,
+    store: &macalla_engines::models::Store,
+    replaced: &'static [macalla_engines::models::Replaced],
+) -> Option<String> {
+    id.map(|id| macalla_engines::models::current_engine_among(id, store, replaced).to_string())
+}
+
+/// The model `id` names: one the catalogue offers, or, when `removing`, one
+/// it replaced, whose file may still be on disk. A replaced model is never
+/// downloaded or imported again.
+fn model_spec(id: &str, removing: bool) -> Result<&'static macalla_engines::models::ModelSpec> {
+    use macalla_engines::models;
+    models::find(id)
+        .or_else(|| {
+            removing
+                .then(|| models::replaced(id).map(|r| &r.old))
+                .flatten()
+        })
+        .ok_or_else(|| {
+            if let Some(r) = models::replaced(id) {
+                return anyhow::anyhow!(words::replaced_not_offered(r.old.id, r.by.id));
+            }
             let known: Vec<&str> = models::catalogue().iter().map(|m| m.id).collect();
             anyhow::anyhow!(
                 "no model called {id:?}. This build has: {}",
                 known.join(", ")
             )
         })
-    };
+}
+
+/// One line for each replaced model with anything left in `store`.
+fn replaced_lines(store: &macalla_engines::models::Store) -> Vec<String> {
+    replaced_lines_among(store, macalla_engines::models::REPLACED)
+}
+
+/// [`replaced_lines`] over `table`, for a test.
+fn replaced_lines_among(
+    store: &macalla_engines::models::Store,
+    table: &[macalla_engines::models::Replaced],
+) -> Vec<String> {
+    use macalla_engines::models::ModelStatus;
+    table
+        .iter()
+        .filter_map(|r| match store.status(&r.old) {
+            ModelStatus::Absent => None,
+            ModelStatus::Partial { bytes } => Some(words::replaced_model_partial(
+                r.old.id,
+                r.old.name,
+                r.by.name,
+                bytes / 1_000_000,
+            )),
+            ModelStatus::Installed(_) => Some(words::replaced_model_on_disk(
+                r.old.id,
+                r.old.name,
+                r.by.name,
+                r.old.megabytes(),
+            )),
+        })
+        .collect()
+}
+
+fn models(action: &ModelsAction) -> Result<()> {
+    use macalla_engines::models::{self, ModelStatus, Progress, Store};
+    let store = Store::shared();
+    let spec_for = |id: &str| model_spec(id, false);
     match action {
         ModelsAction::List => {
             println!("store: {}", store.dir().display());
@@ -1364,6 +1470,9 @@ fn models(action: &ModelsAction) -> Result<()> {
                 if !m.attribution.is_empty() {
                     println!("      {}", m.attribution);
                 }
+            }
+            for line in replaced_lines(&store) {
+                println!("{line}");
             }
             Ok(())
         }
@@ -1410,7 +1519,7 @@ fn models(action: &ModelsAction) -> Result<()> {
             Ok(())
         }
         ModelsAction::Remove { id } => {
-            let spec = spec_for(id)?;
+            let spec = model_spec(id, true)?;
             store.remove(spec)?;
             println!("removed {}", spec.name);
             Ok(())
@@ -1715,17 +1824,35 @@ fn transcribe_markdown(
     out: &mut dyn std::io::Write,
     err: &mut dyn std::io::Write,
 ) -> Result<()> {
-    use macalla_session::{meeting, Error};
     let tools = session.meeting_tools()?;
+    markdown_heard(session, &tools, path, debug, out, err)
+}
+
+/// [`transcribe_markdown`] on `tools`. After the document, a recording
+/// whose voices could not be told apart says why on `err`.
+fn markdown_heard(
+    session: &Session,
+    tools: &macalla_session::meeting::MeetingTools,
+    path: &Path,
+    debug: bool,
+    out: &mut dyn std::io::Write,
+    err: &mut dyn std::io::Write,
+) -> Result<()> {
+    use macalla_session::{meeting, Error};
     let decoded = Instant::now();
     let samples = meeting::decode_recording(path)?;
     let decode_ms = decoded.elapsed().as_secs_f64() * 1000.0;
     let audio_ms = samples.len() as u64 * 1000 / u64::from(macalla_core::audio::SAMPLE_RATE);
     let heard_at = Instant::now();
-    let heard = meeting::transcribe_samples(&tools, samples, &mut |_| {}, &AtomicBool::new(false));
+    let heard = meeting::transcribe_samples(tools, samples, &mut |_| {}, &AtomicBool::new(false));
     let stt_ms = heard_at.elapsed().as_secs_f64() * 1000.0;
     match heard {
-        Ok(heard) => write!(out, "{}", markdown(path, &heard))?,
+        Ok(heard) => {
+            write!(out, "{}", markdown(path, &heard.meeting))?;
+            if let Some(why) = heard.separation_dropped {
+                writeln!(err, "{}", words::voices_lost(why.into()))?;
+            }
+        }
         Err(Error::NothingHeard) => writeln!(
             err,
             "{}",
@@ -1750,6 +1877,7 @@ fn markdown(path: &Path, meeting: &macalla_session::meeting::MeetingTranscript) 
             .file_stem()
             .map(|stem| stem.to_string_lossy().into_owned())
             .unwrap_or_default(),
+        notes: String::new(),
         turns: meeting
             .turns
             .iter()
@@ -2034,7 +2162,7 @@ impl WatchFormat {
         meeting: &macalla_session::meeting::MeetingTranscript,
     ) -> Result<String> {
         Ok(match self {
-            WatchFormat::Txt => render_turns(meeting, None, false)?,
+            WatchFormat::Txt => render_turns(meeting, None, None, false)?,
             WatchFormat::Vtt => macalla_core::vtt::write(&meeting.turns),
             WatchFormat::Srt => macalla_core::srt::write(&meeting.turns),
             WatchFormat::Md => markdown(path, meeting),
@@ -2281,7 +2409,7 @@ fn hear_one(
         }
     };
     let meeting = match meeting::transcribe_samples(tools, samples, &mut |_| {}, stop) {
-        Ok(meeting) => meeting,
+        Ok(heard) => heard.meeting,
         Err(Error::Stopped) => return None,
         Err(Error::NothingHeard) => return Some(Outcome::NoSpeech),
         Err(error) => return Some(Outcome::Failed(NotTranscribed::Engine, error.into())),
@@ -2347,6 +2475,10 @@ fn listen(cli: &Cli, language: &str, opts: ListenOptions<'_>) -> Result<()> {
     if let Some(late) = dictation.late_cleanup.take() {
         if cli.debug {
             eprintln!("{}", late_cleanup_line(&late.wait()));
+            // What a late enhancement was refused is kept too.
+            if let Some(store) = history.as_mut() {
+                macalla_session::learned::save(store);
+            }
         }
     }
     if cli.debug {
@@ -2859,7 +2991,48 @@ fn join(items: &[String]) -> String {
     }
 }
 
-/// The provider flags of `macalla summarise`, as given.
+/// Where a transcript goes, for `macalla summarise` and `macalla ask`.
+#[derive(clap::Args)]
+struct ProviderFlags {
+    /// A server, for example http://localhost:11434, or its API root.
+    #[arg(long, requires = "model", conflicts_with_all = ["anthropic", "pool"])]
+    endpoint: Option<String>,
+    /// Anthropic's Messages API. Needs --model. Without --key-env, reads
+    /// the stored `anthropic` key.
+    #[arg(long, requires = "model", conflicts_with = "pool")]
+    anthropic: bool,
+    /// The model as the server or Anthropic names it.
+    #[arg(long, conflicts_with = "pool")]
+    model: Option<String>,
+    /// The environment variable holding the API key, instead of the
+    /// keychain.
+    #[arg(long, conflicts_with_all = ["key_provider", "pool"])]
+    key_env: Option<String>,
+    /// --endpoint only: a provider id from `macalla key list` whose stored
+    /// key to send.
+    #[arg(long, requires = "endpoint")]
+    key_provider: Option<String>,
+    /// A cloud model in a pool, as provider:model, for example
+    /// openai:gpt-5.6-luna. Repeat it; the first is asked first and the
+    /// next takes over when one fails. Keys come from `macalla key set`.
+    #[arg(long, value_name = "PROVIDER:MODEL")]
+    pool: Vec<String>,
+}
+
+impl ProviderFlags {
+    fn flags(&self) -> SummaryFlags<'_> {
+        SummaryFlags {
+            endpoint: self.endpoint.as_deref(),
+            anthropic: self.anthropic,
+            model: self.model.as_deref(),
+            key_env: self.key_env.as_deref(),
+            key_provider: self.key_provider.as_deref(),
+            pool: &self.pool,
+        }
+    }
+}
+
+/// The provider flags of `macalla summarise` and `macalla ask`, as given.
 struct SummaryFlags<'a> {
     endpoint: Option<&'a str>,
     anthropic: bool,
@@ -2935,10 +3108,16 @@ fn summary_choices(flags: SummaryFlags<'_>) -> Result<Vec<choice::EnhancerChoice
 /// Where the transcript goes is printed before anything is sent. The command
 /// fails when no part could be summarised; parts that failed beside others
 /// that did not are printed with their reason.
-fn summarise_file(path: &Path, choices: &[choice::EnhancerChoice], json: bool) -> Result<()> {
-    use macalla_session::summary::{read_transcript, Summariser};
+fn summarise_file(
+    path: &Path,
+    notes: &str,
+    choices: &[choice::EnhancerChoice],
+    json: bool,
+    follow_up: bool,
+) -> Result<()> {
+    use macalla_session::summary::Summariser;
 
-    let transcript = read_transcript(path)?;
+    let transcript = ask::read_transcript(path)?;
     eprintln!(
         "{}: {} turn(s), {}",
         path.display(),
@@ -2964,7 +3143,18 @@ fn summarise_file(path: &Path, choices: &[choice::EnhancerChoice], json: bool) -
             choice::CleanupReach::Remote => "off this machine",
         }
     );
-    let parts = summariser.summarise(&transcript.turns, &mut |_| {}, &AtomicBool::new(false))?;
+    let parts = summariser.summarise(
+        &transcript.turns,
+        notes,
+        &mut |_| {},
+        &AtomicBool::new(false),
+    )?;
+    if parts
+        .iter()
+        .any(|part| part.lists.as_ref().is_ok_and(|lists| lists.notes.shortened))
+    {
+        eprintln!("{}", words::SUMMARY_NOTES_SHORTENED);
+    }
     for line in dropped_lines(&parts) {
         tracing::debug!("summary line dropped: {line}");
     }
@@ -2976,7 +3166,58 @@ fn summarise_file(path: &Path, choices: &[choice::EnhancerChoice], json: bool) -
     if failed > 0 {
         eprintln!("{failed} of {} parts could not be summarised", parts.len());
     }
+    if follow_up {
+        println!();
+        match render_follow_up(&parts) {
+            Some(text) => print!("{text}"),
+            None => println!("{}", words::NO_FOLLOW_UP),
+        }
+    }
     Ok(())
+}
+
+/// The follow-up of a summary: its opening, then Decided and Actions, each
+/// only when it has items. `None` when there is nothing to say. Made from the
+/// kept items alone; no model is asked.
+fn render_follow_up(parts: &[macalla_core::meeting_summary::PartSummary]) -> Option<String> {
+    let kept: Vec<_> = parts
+        .iter()
+        .map(macalla_core::meetings::SummaryPart::from_part)
+        .collect();
+    let follow_up = macalla_core::meeting_follow_up::follow_up(&kept);
+    if follow_up.is_empty() {
+        return None;
+    }
+    let list = |heading: &str, items: Vec<String>| {
+        let lines: Vec<String> = items.into_iter().map(|item| format!("- {item}")).collect();
+        format!("{heading}\n{}", lines.join("\n"))
+    };
+    let mut blocks = vec![words::FOLLOW_UP_OPENING.to_string()];
+    if !follow_up.decisions.is_empty() {
+        blocks.push(list(words::FOLLOW_UP_DECIDED, follow_up.decisions));
+    }
+    if !follow_up.actions.is_empty() {
+        let actions = follow_up
+            .actions
+            .into_iter()
+            .map(|action| match action.owner {
+                Some(owner) => words::follow_up_action_owned(&owner, &action.text),
+                None => action.text,
+            })
+            .collect();
+        blocks.push(list(words::FOLLOW_UP_ACTIONS, actions));
+    }
+    Some(blocks.join("\n\n") + "\n")
+}
+
+/// The notes `--notes` names, or none. The file is the person's own text and
+/// is sent to the provider that gets the transcript.
+fn read_notes(path: Option<&Path>) -> Result<String> {
+    match path {
+        None => Ok(String::new()),
+        Some(path) => std::fs::read_to_string(path)
+            .with_context(|| words::notes_not_read(&path.display().to_string())),
+    }
 }
 
 /// The summary as it is printed: each part with its times, its three lists,
@@ -2986,11 +3227,25 @@ fn render_summary(parts: &[macalla_core::meeting_summary::PartSummary], json: bo
     use std::fmt::Write as _;
 
     if json {
+        // Where the quote is: the transcript, or the notes of `--notes`.
+        let source = |said: &Option<macalla_core::meeting_summary::Said>| {
+            if said.is_some() {
+                "transcript"
+            } else {
+                "notes"
+            }
+        };
         let points = |points: &[macalla_core::meeting_summary::Point]| {
             serde_json::Value::Array(
                 points
                     .iter()
-                    .map(|point| serde_json::json!({"text": point.text, "quote": point.quote}))
+                    .map(|point| {
+                        serde_json::json!({
+                            "text": point.text,
+                            "quote": point.quote,
+                            "source": source(&point.said),
+                        })
+                    })
                     .collect(),
             )
         };
@@ -3011,6 +3266,7 @@ fn render_summary(parts: &[macalla_core::meeting_summary::PartSummary], json: bo
                                         "text": item.text,
                                         "quote": item.quote,
                                         "owner": item.owner,
+                                        "source": source(&item.said),
                                     })
                                 })
                                 .collect(),
@@ -3029,6 +3285,7 @@ fn render_summary(parts: &[macalla_core::meeting_summary::PartSummary], json: bo
                                 .collect(),
                         );
                         row["assumed_empty"] = serde_json::json!(lists.assumed_empty);
+                        row["notes_shortened"] = serde_json::json!(lists.notes.shortened);
                     }
                     Err(error) => row["error"] = serde_json::json!(error.to_string()),
                 }
@@ -3062,14 +3319,23 @@ fn render_summary(parts: &[macalla_core::meeting_summary::PartSummary], json: bo
         );
         match &part.lists {
             Ok(lists) => {
-                let quoted = |text: &str, quote: &str| format!("{text} \"{quote}\"");
+                // An item from the notes says so after its quote.
+                let quoted =
+                    |text: &str,
+                     quote: &str,
+                     said: &Option<macalla_core::meeting_summary::Said>| {
+                        match said {
+                            Some(_) => format!("{text} \"{quote}\""),
+                            None => format!("{text} \"{quote}\" ({})", words::SUMMARY_FROM_NOTES),
+                        }
+                    };
                 list(
                     &mut out,
                     "Key points",
                     lists
                         .key_points
                         .iter()
-                        .map(|p| quoted(&p.text, &p.quote))
+                        .map(|p| quoted(&p.text, &p.quote, &p.said))
                         .collect(),
                 );
                 list(
@@ -3078,7 +3344,7 @@ fn render_summary(parts: &[macalla_core::meeting_summary::PartSummary], json: bo
                     lists
                         .decisions
                         .iter()
-                        .map(|p| quoted(&p.text, &p.quote))
+                        .map(|p| quoted(&p.text, &p.quote, &p.said))
                         .collect(),
                 );
                 list(
@@ -3088,8 +3354,10 @@ fn render_summary(parts: &[macalla_core::meeting_summary::PartSummary], json: bo
                         .action_items
                         .iter()
                         .map(|item| match &item.owner {
-                            Some(owner) => format!("{owner}: {}", quoted(&item.text, &item.quote)),
-                            None => quoted(&item.text, &item.quote),
+                            Some(owner) => {
+                                format!("{owner}: {}", quoted(&item.text, &item.quote, &item.said))
+                            }
+                            None => quoted(&item.text, &item.quote, &item.said),
                         })
                         .collect(),
                 );
@@ -3108,6 +3376,9 @@ fn render_summary(parts: &[macalla_core::meeting_summary::PartSummary], json: bo
                         );
                     }
                 }
+            }
+            Err(macalla_core::Error::ReplyCut { .. }) => {
+                let _ = writeln!(out, "{}", words::SUMMARY_PART_CUT);
             }
             Err(error) => {
                 let _ = writeln!(out, "Could not summarise this part: {error}");
@@ -3187,14 +3458,24 @@ fn live_meeting(cli: &Cli, language: &str, device: Option<&str>, json: bool) -> 
         let _recorded = SetOnDrop(&recorded);
         prepared.record(&mut |_| {}, &ending)
     });
+    // A microphone-only meeting asks for no separator, so it never has a
+    // reason the speed check turned one down (`live_labels_off`).
     let LiveMeeting {
         meeting,
         ended_early,
+        separation_dropped,
+        ..
     } = result.map_err(live_failure)?;
-    print!("{}", render_turns(&meeting, ended_early.as_ref(), json)?);
+    print!(
+        "{}",
+        render_turns(&meeting, ended_early.as_ref(), separation_dropped, json)?
+    );
     if let Some(error) = &ended_early {
         tracing::debug!(%error, "the live meeting stopped early");
         eprintln!("{}", words::live_ended_early(error));
+    }
+    if let Some(why) = separation_dropped {
+        eprintln!("{}", words::separation_dropped(why));
     }
     Ok(())
 }
@@ -3233,10 +3514,12 @@ fn live_failure(error: macalla_session::Error) -> anyhow::Error {
 /// A meeting's turns as they are printed: one paragraph each, with the
 /// speaker's name in front when it has one, or as JSON with their times.
 /// `ended_early` is in the JSON as the error's own text, for a program; a
-/// person reads the sentence on stderr.
+/// person reads the sentence on stderr. `separation_dropped` is in the JSON
+/// as its code ([`separation_dropped_code`]), and on stderr as a sentence.
 fn render_turns(
     meeting: &macalla_session::meeting::MeetingTranscript,
     ended_early: Option<&macalla_session::Error>,
+    separation_dropped: Option<macalla_session::live_meeting::SeparationDropped>,
     json: bool,
 ) -> Result<String> {
     if json {
@@ -3254,6 +3537,7 @@ fn render_turns(
             "named_speakers": meeting.named_speakers,
             "audio_ms": meeting.audio_ms,
             "ended_early": ended_early.map(ToString::to_string),
+            "separation_dropped": separation_dropped.map(separation_dropped_code),
         });
         return Ok(format!("{}\n", serde_json::to_string_pretty(&payload)?));
     }
@@ -3267,6 +3551,19 @@ fn render_turns(
         .collect::<Vec<_>>()
         .join("\n\n");
     Ok(format!("{text}\n"))
+}
+
+/// Why a meeting stopped telling its voices apart, as `--json` gives it:
+/// the code a kept meeting stores for the same reason
+/// ([`macalla_session::meetings::voices_lost_code`]), and
+/// `failed_before_any_voice` for the one reason a kept meeting folds into
+/// `failed`, which is the CLI's own. Codes, never renamed.
+fn separation_dropped_code(why: macalla_session::live_meeting::SeparationDropped) -> &'static str {
+    use macalla_session::live_meeting::SeparationDropped;
+    match why {
+        SeparationDropped::FailedBeforeAnyVoice => "failed_before_any_voice",
+        kept => macalla_session::meetings::voices_lost_code(kept.into()),
+    }
 }
 
 /// A time in a meeting, as minutes and seconds, with hours once there are any.
@@ -3285,6 +3582,23 @@ mod tests {
     use super::*;
     use clap::CommandFactory;
     use macalla_session::CloudFailure;
+
+    #[test]
+    fn the_graphics_card_is_asked_for_with_a_flag_on_either_side_of_the_command() {
+        let cli = |args: &[&str]| Cli::try_parse_from(args).unwrap().gpu;
+        assert!(!cli(&["macalla", "doctor"]), "off unless asked");
+        assert!(cli(&["macalla", "--gpu", "doctor"]));
+        assert!(cli(&["macalla", "doctor", "--gpu"]));
+        let command = Cli::command();
+        let flag = command
+            .get_arguments()
+            .find(|a| a.get_id() == "gpu")
+            .expect("a --gpu flag");
+        assert_eq!(
+            flag.get_help().map(ToString::to_string).as_deref(),
+            Some("Run local speech models on the graphics card (Windows; off by default)")
+        );
+    }
 
     /// An engine that hears "we ship on friday" in any recording of a second
     /// or more, and nothing in a shorter one, counting how many of it were
@@ -3567,6 +3881,104 @@ mod tests {
         assert!(config(&with, "en-GB", None, None).clean_transcript);
         let without = parse(&["a.wav"]);
         assert!(!config(&without, "en-GB", None, None).clean_transcript);
+    }
+
+    /// The catalogue's replaced entry with sizes of a few kB, and an empty
+    /// store of its own named `name`.
+    fn small_replaced(
+        name: &str,
+    ) -> (
+        &'static [macalla_engines::models::Replaced],
+        macalla_engines::models::Store,
+        PathBuf,
+    ) {
+        use macalla_engines::models::{
+            ModelSpec, Replaced, Store, WHISPER_LARGE_V3_TURBO, WHISPER_MEDIUM,
+        };
+        let table: &'static [Replaced] = Box::leak(Box::new([Replaced {
+            old: ModelSpec {
+                bytes: 4096,
+                ..WHISPER_MEDIUM
+            },
+            by: ModelSpec {
+                bytes: 4096,
+                ..WHISPER_LARGE_V3_TURBO
+            },
+        }]));
+        let dir = std::env::temp_dir().join(format!("macalla-cli-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        (table, Store::at(dir.clone()), dir)
+    }
+
+    fn place(store: &macalla_engines::models::Store, spec: &macalla_engines::models::ModelSpec) {
+        std::fs::write(store.path_for(spec), vec![0u8; spec.bytes as usize]).unwrap();
+    }
+
+    #[test]
+    fn an_engine_whose_model_was_replaced_runs_until_its_replacement_is_downloaded() {
+        let (table, store, dir) = small_replaced("engine-flag");
+        let (old, by) = (&table[0].old, &table[0].by);
+        let flag = |id: &str| engine_flag(Some(id), &store, table);
+        assert_eq!(
+            flag("whisper-medium").as_deref(),
+            Some("whisper-large-v3-turbo")
+        );
+        place(&store, old);
+        assert_eq!(flag("whisper-medium").as_deref(), Some("whisper-medium"));
+        place(&store, by);
+        assert_eq!(
+            flag("whisper-medium").as_deref(),
+            Some("whisper-large-v3-turbo")
+        );
+        assert_eq!(
+            flag("whisper-medium.en").as_deref(),
+            Some("whisper-medium.en")
+        );
+        assert_eq!(engine_flag(None, &store, table), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_replaced_models_file_is_listed_and_can_be_removed_but_not_downloaded() {
+        let (table, store, dir) = small_replaced("list");
+        let (old, by) = (&table[0].old, &table[0].by);
+        assert!(replaced_lines_among(&store, table).is_empty());
+        place(&store, old);
+        assert_eq!(
+            replaced_lines_among(&store, table),
+            [words::replaced_model_on_disk(
+                old.id,
+                old.name,
+                by.name,
+                old.megabytes()
+            )]
+        );
+        store.remove(old).unwrap();
+        assert!(replaced_lines_among(&store, table).is_empty());
+        // Part of a download: said as the part, with what is on disk.
+        std::fs::write(dir.join(format!("{}.part", old.file)), vec![0u8; 2_500_000]).unwrap();
+        assert_eq!(
+            replaced_lines_among(&store, table),
+            [words::replaced_model_partial(old.id, old.name, by.name, 2)]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        use macalla_engines::models::{WHISPER_LARGE_V3_TURBO, WHISPER_MEDIUM};
+        assert_eq!(model_spec("whisper-medium", true).unwrap(), &WHISPER_MEDIUM);
+        let refused = model_spec("whisper-medium", false).unwrap_err().to_string();
+        assert_eq!(
+            refused,
+            words::replaced_not_offered("whisper-medium", "whisper-large-v3-turbo")
+        );
+        assert!(model_spec("no-such-model", false)
+            .unwrap_err()
+            .to_string()
+            .starts_with("no model called"));
+        assert_eq!(
+            model_spec("whisper-large-v3-turbo", false).unwrap(),
+            &WHISPER_LARGE_V3_TURBO
+        );
     }
 
     #[test]
@@ -4189,6 +4601,7 @@ mod tests {
     #[test]
     fn a_live_meetings_turns_print_as_paragraphs_with_any_speaker_in_front() {
         let alone = macalla_session::meeting::MeetingTranscript {
+            voices: Vec::new(),
             turns: vec![
                 turn(None, 0, "We ship on Friday."),
                 turn(None, 2_000, "Agreed."),
@@ -4197,16 +4610,17 @@ mod tests {
             audio_ms: Some(3_000),
         };
         assert_eq!(
-            render_turns(&alone, None, false).unwrap(),
+            render_turns(&alone, None, None, false).unwrap(),
             "We ship on Friday.\n\nAgreed.\n"
         );
         let named = macalla_session::meeting::MeetingTranscript {
+            voices: Vec::new(),
             turns: vec![turn(Some("You"), 0, "We ship on Friday.")],
             named_speakers: true,
             audio_ms: Some(1_000),
         };
         assert_eq!(
-            render_turns(&named, None, false).unwrap(),
+            render_turns(&named, None, None, false).unwrap(),
             "You: We ship on Friday.\n"
         );
     }
@@ -4214,6 +4628,7 @@ mod tests {
     #[test]
     fn a_live_meetings_json_carries_each_turn_its_times_and_why_it_ended_early() {
         let meeting = macalla_session::meeting::MeetingTranscript {
+            voices: Vec::new(),
             turns: vec![turn(None, 500, "We ship on Friday.")],
             named_speakers: false,
             audio_ms: Some(2_000),
@@ -4222,15 +4637,95 @@ mod tests {
             "USB Microphone".into(),
         ));
         let printed: serde_json::Value =
-            serde_json::from_str(&render_turns(&meeting, Some(&lost), true).unwrap()).unwrap();
+            serde_json::from_str(&render_turns(&meeting, Some(&lost), None, true).unwrap())
+                .unwrap();
         assert_eq!(printed["turns"][0]["start_ms"], 500);
         assert_eq!(printed["turns"][0]["speaker"], serde_json::Value::Null);
         assert_eq!(printed["audio_ms"], 2_000);
         assert_eq!(printed["named_speakers"], false);
         assert_eq!(printed["ended_early"], lost.to_string());
         let clean: serde_json::Value =
-            serde_json::from_str(&render_turns(&meeting, None, true).unwrap()).unwrap();
+            serde_json::from_str(&render_turns(&meeting, None, None, true).unwrap()).unwrap();
         assert_eq!(clean["ended_early"], serde_json::Value::Null);
+        assert_eq!(clean["separation_dropped"], serde_json::Value::Null);
+    }
+
+    /// Why the voices stopped being told apart is in the JSON as a code, the
+    /// stored meeting's own where it has one, never as a sentence.
+    #[test]
+    fn a_live_meetings_json_says_why_its_voices_stopped_being_told_apart_as_a_code() {
+        use macalla_session::live_meeting::SeparationDropped;
+        let meeting = macalla_session::meeting::MeetingTranscript {
+            voices: Vec::new(),
+            turns: vec![turn(Some("Others"), 0, "We ship on Friday.")],
+            named_speakers: true,
+            audio_ms: Some(1_000),
+        };
+        let code = |why| {
+            let printed: serde_json::Value =
+                serde_json::from_str(&render_turns(&meeting, None, Some(why), true).unwrap())
+                    .unwrap();
+            printed["separation_dropped"].clone()
+        };
+        assert_eq!(code(SeparationDropped::FellBehind), "fell_behind");
+        assert_eq!(code(SeparationDropped::SlowToFinish), "slow_to_finish");
+        assert_eq!(code(SeparationDropped::Failed), "failed");
+        assert_eq!(
+            code(SeparationDropped::FailedBeforeAnyVoice),
+            "failed_before_any_voice"
+        );
+        assert_eq!(
+            render_turns(&meeting, None, Some(SeparationDropped::Failed), false).unwrap(),
+            "Others: We ship on Friday.\n",
+            "the text is the turns alone: the sentence goes to stderr"
+        );
+    }
+
+    /// A separator that cannot tell anything apart, for a recording heard
+    /// as a meeting.
+    struct FailingSeparator;
+
+    impl macalla_core::speakers::SpeakerSeparator for FailingSeparator {
+        fn id(&self) -> &'static str {
+            "failing"
+        }
+        fn max_speakers(&self) -> u8 {
+            4
+        }
+        fn stream(&self) -> macalla_core::Result<Box<dyn macalla_core::speakers::SeparatorStream>> {
+            Err(macalla_core::Error::Unsupported {
+                engine: "failing",
+                what: "a stream",
+            })
+        }
+    }
+
+    /// A file heard as Markdown whose voices could not be told apart is
+    /// written whole, and the reason is said on stderr.
+    #[test]
+    fn a_file_whose_voices_were_not_told_apart_says_so_after_its_markdown() {
+        let dir = temp_dir("markdown-voices-lost");
+        let standup = dir.join("Team standup.wav");
+        write_wav(&standup, 2_000);
+        let (session, _) = counted_session();
+        let tools = session
+            .meeting_tools()
+            .unwrap()
+            .with_separator(Arc::new(FailingSeparator));
+
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        markdown_heard(&session, &tools, &standup, false, &mut stdout, &mut stderr).unwrap();
+        assert_eq!(
+            String::from_utf8(stdout).unwrap(),
+            "# Team standup\n\n## Transcript\n\n(0:00) We ship on friday\n"
+        );
+        assert_eq!(
+            String::from_utf8(stderr).unwrap(),
+            format!(
+                "{}\n",
+                words::voices_lost(macalla_core::meetings::VoicesLost::Failed)
+            )
+        );
     }
 
     #[test]
@@ -4841,6 +5336,55 @@ mod tests {
         assert!(parse(&["--key-provider", "openai"]).is_err());
     }
 
+    #[test]
+    fn ask_takes_a_file_a_question_and_the_summary_provider_flags() {
+        let parse = |args: &[&str]| Cli::try_parse_from([&["macalla", "ask"], args].concat());
+        assert!(parse(&["meeting.vtt", "When does it ship?"]).is_ok());
+        assert!(parse(&["meeting.vtt"]).is_err(), "a question is required");
+        assert!(parse(&[
+            "meeting.vtt",
+            "When does it ship?",
+            "--endpoint",
+            "http://localhost:11434",
+            "--model",
+            "granite4.1:3b",
+            "--json"
+        ])
+        .is_ok());
+        assert!(parse(&[
+            "meeting.vtt",
+            "When?",
+            "--pool",
+            "openai:gpt-5.6-luna",
+            "--anthropic",
+            "--model",
+            "m"
+        ])
+        .is_err());
+        assert!(
+            parse(&["meeting.vtt", "When?", "--notes", "notes.txt"]).is_err(),
+            "notes are not sent with a question"
+        );
+        let Ok(Cli {
+            command: Command::Ask {
+                question, provider, ..
+            },
+            ..
+        }) = parse(&[
+            "meeting.vtt",
+            "When?",
+            "--anthropic",
+            "--model",
+            "claude-test",
+        ])
+        else {
+            panic!("ask did not parse");
+        };
+        assert_eq!(question, "When?");
+        assert!(provider.anthropic);
+        assert_eq!(provider.model.as_deref(), Some("claude-test"));
+    }
+
     fn no_flags() -> SummaryFlags<'static> {
         SummaryFlags {
             endpoint: None,
@@ -4983,7 +5527,7 @@ mod tests {
             ActionItem, DropCause, DroppedItem, PartLists, PartSummary, Point, Said, Section,
         };
         use macalla_core::summary::DropReason;
-        let said = |turn: usize| Said { turn, start_ms: 0 };
+        let said = |turn: usize| Some(Said { turn, start_ms: 0 });
         vec![
             PartSummary {
                 start_ms: 0,
@@ -5014,6 +5558,7 @@ mod tests {
                         },
                     ],
                     assumed_empty: 1,
+                    notes: Default::default(),
                 }),
             },
             PartSummary {
@@ -5025,6 +5570,54 @@ mod tests {
                 }),
             },
         ]
+    }
+
+    #[test]
+    fn a_follow_up_is_made_from_the_kept_items_only_and_a_failed_part_adds_nothing() {
+        assert_eq!(
+            render_follow_up(&summary_parts()).as_deref(),
+            Some(
+                "Thanks for today. Here is what we agreed.\n\n\
+                 Actions\n- Brian: Write the release notes\n"
+            ),
+            "no Decided block without decisions; no key points; the dropped lines stay out"
+        );
+    }
+
+    #[test]
+    fn a_summary_with_no_decisions_or_actions_has_no_follow_up() {
+        let parts = vec![macalla_core::meeting_summary::PartSummary {
+            start_ms: 0,
+            end_ms: 1,
+            lists: Ok(Default::default()),
+        }];
+        assert_eq!(render_follow_up(&parts), None);
+    }
+
+    #[test]
+    fn follow_up_is_a_flag_of_summarise_and_does_not_go_with_json() {
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from([&["macalla", "summarise", "m.vtt"], args].concat())
+        };
+        assert!(parse(&["--follow-up"]).is_ok());
+        assert!(parse(&["--follow-up", "--json"]).is_err());
+    }
+
+    #[test]
+    fn a_part_whose_reply_was_cut_says_so_in_its_own_words() {
+        let parts = vec![macalla_core::meeting_summary::PartSummary {
+            start_ms: 0,
+            end_ms: 65_000,
+            lists: Err(macalla_core::Error::ReplyCut {
+                backend: "apple-intelligence",
+                limit: 2_000,
+            }),
+        }];
+        let text = render_summary(&parts, false);
+        assert!(text.contains(words::SUMMARY_PART_CUT), "{text}");
+        // The log text, with its id and token count, stays out of it.
+        assert!(!text.contains("apple-intelligence"), "{text}");
+        assert!(!text.contains("2000 tokens"), "{text}");
     }
 
     #[test]
@@ -5073,6 +5666,102 @@ mod tests {
         assert!(parts[1]["error"]
             .as_str()
             .is_some_and(|error| error.contains("reply was empty")));
+    }
+
+    /// One part whose second key point and only action item rest on the notes.
+    fn summary_parts_from_notes() -> Vec<macalla_core::meeting_summary::PartSummary> {
+        use macalla_core::meeting_summary::{
+            ActionItem, NotesSent, PartLists, PartSummary, Point, Said,
+        };
+        vec![PartSummary {
+            start_ms: 0,
+            end_ms: 1_000,
+            lists: Ok(PartLists {
+                key_points: vec![
+                    Point {
+                        text: "The parser ships Friday".to_string(),
+                        quote: "ship the parser by Friday".to_string(),
+                        said: Some(Said {
+                            turn: 0,
+                            start_ms: 0,
+                        }),
+                    },
+                    Point {
+                        text: "Budget is capped".to_string(),
+                        quote: "budget is capped at ten thousand".to_string(),
+                        said: None,
+                    },
+                ],
+                action_items: vec![ActionItem {
+                    text: "Send the invoice".to_string(),
+                    quote: "Priya will send the invoice".to_string(),
+                    owner: None,
+                    said: None,
+                }],
+                notes: NotesSent {
+                    text: "budget is capped at ten thousand".to_string(),
+                    shortened: true,
+                },
+                ..PartLists::default()
+            }),
+        }]
+    }
+
+    #[test]
+    fn a_summary_marks_the_items_that_rest_on_the_notes_in_text_and_in_json() {
+        let text = render_summary(&summary_parts_from_notes(), false);
+        let from_notes = crate::words::SUMMARY_FROM_NOTES;
+        assert!(
+            text.contains(&format!(
+                "- Budget is capped \"budget is capped at ten thousand\" ({from_notes})"
+            )),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!(
+                "- Send the invoice \"Priya will send the invoice\" ({from_notes})"
+            )),
+            "{text}"
+        );
+        assert!(
+            text.contains("- The parser ships Friday \"ship the parser by Friday\"\n"),
+            "{text}"
+        );
+
+        let json: serde_json::Value =
+            serde_json::from_str(&render_summary(&summary_parts_from_notes(), true)).unwrap();
+        let part = &json["parts"][0];
+        assert_eq!(part["key_points"][0]["source"], "transcript");
+        assert_eq!(part["key_points"][1]["source"], "notes");
+        assert_eq!(part["action_items"][0]["source"], "notes");
+        assert_eq!(part["notes_shortened"], true);
+    }
+
+    #[test]
+    fn summarise_takes_notes_from_a_file() {
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from([&["macalla", "summarise", "m.vtt"], args].concat())
+        };
+        assert!(parse(&["--notes", "notes.txt"]).is_ok());
+        assert!(parse(&["--notes"]).is_err());
+    }
+
+    #[test]
+    fn notes_are_read_from_the_file_named_and_a_missing_one_says_which() {
+        let dir = std::env::temp_dir().join(format!("macalla-notes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("notes.txt");
+        std::fs::write(&file, "Ask about the budget\n").unwrap();
+        assert_eq!(read_notes(Some(&file)).unwrap(), "Ask about the budget\n");
+        assert_eq!(read_notes(None).unwrap(), "");
+        let missing = dir.join("none.txt");
+        let error = read_notes(Some(&missing)).unwrap_err().to_string();
+        assert_eq!(
+            error,
+            crate::words::notes_not_read(&missing.display().to_string())
+        );
+        assert!(error.contains("none.txt"), "{error}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -1,0 +1,51 @@
+WEBVTT
+
+NOTE Invented for a summary evaluation: no real people, no recorded speech.
+
+00:00:01.000 --> 00:00:10.000
+<v Grainne Walsh>Hello Cathal, thanks for coming in. Did you find the building all right? The car park is a nightmare.
+
+00:00:10.000 --> 00:00:17.000
+<v Cathal Brennan>Hello, yes, no problem, I came on the bus. Thank you for having me.
+
+00:00:17.000 --> 00:00:25.000
+<v Grainne Walsh>Lovely. Let us start with your current role. Tell me what you do day to day.
+
+00:00:25.000 --> 00:00:40.000
+<v Cathal Brennan>I have been a backend engineer for three years at a small delivery company. Mostly I look after the route planning service, which works out the order of stops for each driver every morning.
+
+00:00:40.000 --> 00:00:46.000
+<v Grainne Walsh>Good. Can you tell me about a hard bug you tracked down?
+
+00:00:46.000 --> 00:01:11.000
+<v Cathal Brennan>Yes. We had a memory leak in a queue worker. It crashed about every two days, always in the early hours. I took heap snapshots on a test copy and compared them, and the growth was in open database handles. The worker never closed its database connections when a job failed. I fixed that and added an alert on memory.
+
+00:01:11.000 --> 00:01:17.000
+<v Grainne Walsh>Nice. Next, tell me about a time you disagreed with a colleague.
+
+00:01:17.000 --> 00:01:39.000
+<v Cathal Brennan>A senior colleague wanted to rewrite the planning service, and I thought we should refactor it a piece at a time. We were stuck for a week, so I suggested a two week spike where we tried my approach on one module. The numbers were good and we kept going with the refactor.
+
+00:01:39.000 --> 00:01:46.000
+<v Grainne Walsh>So you settled it with evidence. How about mentoring? Have you helped anyone more junior?
+
+00:01:46.000 --> 00:01:56.000
+<v Cathal Brennan>Two juniors joined last year and I did weekly pairing with each of them. One of them now owns the notification module.
+
+00:01:56.000 --> 00:02:01.000
+<v Grainne Walsh>And why are you looking to move on?
+
+00:02:01.000 --> 00:02:15.000
+<v Cathal Brennan>I enjoy the work, but I want to work at larger scale. We handle a few thousand deliveries a day and I would like to learn what changes at a hundred times that.
+
+00:02:15.000 --> 00:02:19.000
+<v Grainne Walsh>Fair enough. Any questions for me?
+
+00:02:19.000 --> 00:02:25.000
+<v Cathal Brennan>Just one. What does the on call rota look like for the team?
+
+00:02:25.000 --> 00:02:44.000
+<v Grainne Walsh>One week in six, with a day off after. Right, next steps. I will send you a short coding exercise tomorrow, and you have until the following Friday to return it. If that goes well you will meet the hiring manager for a final conversation.
+
+00:02:44.000 --> 00:02:50.000
+<v Cathal Brennan>That sounds good. Thank you again, and I will watch for the email.

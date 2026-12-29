@@ -54,6 +54,49 @@ const DEVICE_SETTING: &str = "device";
 /// anything else, including never set, is off.
 const CLEAN_TRANSCRIPT_SETTING: &str = "clean_transcript";
 
+/// The settings key for keeping a live meeting's recording after its pass:
+/// `"on"` when the person turned it on; anything else, including never set,
+/// is off, and the sound goes once the pass is done.
+const MEETING_KEEP_AUDIO_SETTING: &str = "meeting_keep_audio";
+
+/// The settings key for running speech models on the graphics card: `"on"`
+/// once the person turned it on; anything else, including never set, is off.
+const GPU_ALLOWED_SETTING: &str = "gpu_allowed";
+
+/// The settings key for the graphics card's open fences (`gpu.rs`): the
+/// models, comma-separated and in order, that began loading on the card and
+/// whose first run there has not returned. Empty when none. Found non-empty
+/// at the next start, it means a model never got that far.
+const GPU_TRIAL_SETTING: &str = "gpu_trial";
+
+/// The settings key for the Models page's one sentence that Macalla turned
+/// the graphics card off itself: why (`gpu.rs`'s reasons; `"on"` from an
+/// earlier build) until the card has said it once, then empty.
+const GPU_SWITCHED_BACK_SETTING: &str = "gpu_switched_back";
+
+/// The settings key for how many starts on the graphics card in a row have
+/// not ended cleanly yet (`gpu.rs`): counted at each such start, back to 0
+/// at a clean quit and after ten minutes running.
+const GPU_UNCLEAN_STARTS_SETTING: &str = "gpu_unclean_starts";
+
+/// The settings key for the setup checklist's Meetings step: `"on"` once the
+/// person skipped the speaker separation download there, so it is not
+/// started again at the next launch. Anything else, including never set, is
+/// not skipped. The Models page can still download it.
+const SEPARATION_SKIPPED_SETTING: &str = "separation_skipped";
+
+/// The settings key for whether the setup checklist's Meetings step has had
+/// its one automatic start: `"on"` from the first time it was shown, so the
+/// download starts by itself in the first onboarding only. After that it
+/// waits for the step's Download button.
+const SEPARATION_OFFERED_SETTING: &str = "separation_offered";
+
+/// The settings key for the engine id chosen on the setup checklist while
+/// its model downloads: chosen when that model lands, in this run or a
+/// later one. Empty when none waits. Any other transcription choice clears
+/// it in the same lock that writes that choice.
+const PENDING_ENGINE_SETTING: &str = "pending_engine";
+
 /// The settings key for how long an idle local engine stays loaded before it
 /// is dropped to free its memory (a resident Parakeet is ~900 MB; SPEC §7's
 /// idle budget is 400 MB): a number of minutes, or `"indefinite"` to keep it
@@ -118,6 +161,23 @@ const CLEANUP_MODEL_SETTING: &str = "cleanup_model";
 /// ticked order. Empty for every other kind.
 const CLEANUP_POOL_SETTING: &str = "cleanup_pool";
 
+/// The settings key for the notes model's server address: summaries are
+/// written there instead of by the cleanup choice. Empty is no notes model,
+/// the same convention [`CLOUD_PROVIDER_SETTING`] uses.
+const NOTES_ADDRESS_SETTING: &str = "notes_address";
+
+/// The settings key for the notes model's tag. Empty with the address.
+const NOTES_MODEL_SETTING: &str = "notes_model";
+
+/// A stored notes model choice: the server, and the model's exact tag on it.
+/// Kept apart from [`CleanupChoice`] and never changed by it: it is the
+/// summary choice alone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotesModelChoice {
+    pub address: String,
+    pub model: String,
+}
+
 /// One ticked model in a stored pool: a provider id and that provider's own
 /// model id.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -181,7 +241,8 @@ impl HistoryHandle {
             .and_then(|dir| SqliteHistory::open(&dir.join(FILE_NAME)).map_err(|e| e.to_string()));
         match store {
             Ok(store) => {
-                let handle = Self::from_store(store);
+                macalla_session::learned::load(&store);
+                let handle = Self::from_store_with(store, &engine_model_installed);
                 handle.purge(Moment::Launch);
                 handle
             }
@@ -192,7 +253,21 @@ impl HistoryHandle {
         }
     }
 
+    /// A store with no model on disk beside it, for tests.
+    #[cfg(test)]
     fn from_store(store: SqliteHistory) -> Self {
+        Self::from_store_with(store, &|| false)
+    }
+
+    /// [`from_store`](Self::from_store), told whether an engine's model is
+    /// already on disk ([`mark_existing_install`]).
+    fn from_store_with(
+        mut store: SqliteHistory,
+        engine_model_installed: &dyn Fn() -> bool,
+    ) -> Self {
+        if let Err(error) = mark_existing_install(&mut store, engine_model_installed) {
+            tracing::warn!(%error, "could not check for an earlier install");
+        }
         Self(Arc::new(Mutex::new(Some(store))))
     }
 
@@ -214,6 +289,27 @@ impl HistoryHandle {
             .as_ref()
             .map(|store| store.list(KEEP).unwrap())
             .unwrap_or_default()
+    }
+
+    /// [`HistoryHandle::save_learned`], skipped when History is busy, so the
+    /// caller is never held up: the quit path.
+    pub fn save_learned_if_free(&self) {
+        let Ok(mut guard) = self.0.try_lock() else {
+            return;
+        };
+        if let Some(store) = guard.as_mut() {
+            macalla_session::learned::save(store);
+        }
+    }
+
+    /// Keep what endpoints have refused so far. A no-op when the History
+    /// file could not be opened; the History setting governs dictations, not
+    /// this.
+    pub fn save_learned(&self) {
+        let mut guard = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(store) = guard.as_mut() {
+            macalla_session::learned::save(store);
+        }
     }
 
     /// Keep a dictation, and say which row it is in so cleanup that finishes
@@ -409,11 +505,19 @@ impl HistoryHandle {
 
     /// The engine the person chose, by id, or `None` for the platform's
     /// default. Kept beside the retention rule: the history file is the
-    /// one settings store there is.
+    /// one settings store there is. A choice of an engine whose model the
+    /// catalogue replaced reads as the engine to run now
+    /// ([`stored_engine`], [`shared_engine`]).
     pub fn engine_choice(&self) -> Option<String> {
+        self.engine_choice_with(&shared_engine)
+    }
+
+    /// [`HistoryHandle::engine_choice`], reading a stored id through
+    /// `resolve`.
+    pub(crate) fn engine_choice_with(&self, resolve: Resolve<'_>) -> Option<String> {
         let guard = self.0.lock().unwrap_or_else(|p| p.into_inner());
         let store = guard.as_ref()?;
-        store.setting(ENGINE_SETTING).ok().flatten()
+        stored_engine(store, ENGINE_SETTING, resolve).ok().flatten()
     }
 
     /// Dictate on local engine `id` from now on, clearing any stored cloud
@@ -428,9 +532,95 @@ impl HistoryHandle {
         let Some(store) = guard.as_mut() else {
             return Err(HISTORY_OFF_CHOICE.into());
         };
+        // The waiting choice goes first: a model landing late must never
+        // undo this one.
+        store.set_setting(PENDING_ENGINE_SETTING, "")?;
         store.set_setting(ENGINE_SETTING, id)?;
         store.set_setting(CLOUD_PROVIDER_SETTING, "")?;
         Ok(store.set_setting(CLOUD_MODEL_SETTING, "")?)
+    }
+
+    /// The engine waiting on its download, by id, if any.
+    pub fn pending_engine(&self) -> Option<String> {
+        self.pending_engine_with(&shared_engine)
+    }
+
+    /// [`HistoryHandle::pending_engine`], reading the stored id through
+    /// `resolve`.
+    pub(crate) fn pending_engine_with(&self, resolve: Resolve<'_>) -> Option<String> {
+        let guard = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        guard
+            .as_ref()
+            .and_then(|store| {
+                stored_engine(store, PENDING_ENGINE_SETTING, resolve)
+                    .ok()
+                    .flatten()
+            })
+            .filter(|id| !id.is_empty())
+    }
+
+    /// Choose `engine` once its model lands. The stored choice is untouched
+    /// until then.
+    pub fn set_pending_engine(&self, engine: &str) -> Result<(), CommandError> {
+        let mut guard = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(store) = guard.as_mut() else {
+            return Err(HISTORY_OFF_CHOICE.into());
+        };
+        Ok(store.set_setting(PENDING_ENGINE_SETTING, engine)?)
+    }
+
+    /// Choose `engine` now its model has landed, only if it is still the one
+    /// waiting: checked and written in one lock, so a choice made in between
+    /// wins. Returns whether it was chosen.
+    pub fn choose_pending(&self, engine: &str) -> Result<bool, CommandError> {
+        self.choose_pending_with(engine, &shared_engine)
+    }
+
+    /// [`HistoryHandle::choose_pending`], reading the waiting id through
+    /// `resolve`.
+    pub(crate) fn choose_pending_with(
+        &self,
+        engine: &str,
+        resolve: Resolve<'_>,
+    ) -> Result<bool, CommandError> {
+        let mut guard = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(store) = guard.as_mut() else {
+            return Err(HISTORY_OFF_CHOICE.into());
+        };
+        let waiting = stored_engine(store, PENDING_ENGINE_SETTING, resolve)?;
+        if engine.is_empty() || waiting.as_deref() != Some(engine) {
+            return Ok(false);
+        }
+        store.set_setting(PENDING_ENGINE_SETTING, "")?;
+        store.set_setting(ENGINE_SETTING, engine)?;
+        store.set_setting(CLOUD_PROVIDER_SETTING, "")?;
+        store.set_setting(CLOUD_MODEL_SETTING, "")?;
+        Ok(true)
+    }
+
+    /// Stop waiting for `engine`, if it is the one waiting: its download was
+    /// cancelled, or its model removed.
+    pub fn forget_pending(&self, engine: &str) -> Result<(), CommandError> {
+        self.forget_pending_with(engine, &shared_engine)
+    }
+
+    /// [`HistoryHandle::forget_pending`], reading the waiting id through
+    /// `resolve`.
+    pub(crate) fn forget_pending_with(
+        &self,
+        engine: &str,
+        resolve: Resolve<'_>,
+    ) -> Result<(), CommandError> {
+        let mut guard = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(store) = guard.as_mut() else {
+            return Err(HISTORY_OFF_CHOICE.into());
+        };
+        if !engine.is_empty()
+            && stored_engine(store, PENDING_ENGINE_SETTING, resolve)?.as_deref() == Some(engine)
+        {
+            store.set_setting(PENDING_ENGINE_SETTING, "")?;
+        }
+        Ok(())
     }
 
     /// The microphone the person chose, by name, or `None` for the system
@@ -487,6 +677,86 @@ impl HistoryHandle {
             .is_some_and(|v| v == "on")
     }
 
+    /// Whether the person keeps live meetings' recordings after their pass:
+    /// off until they turn it on, and `None` when History cannot say (it
+    /// never opened, or the read failed), which a caller must not take as
+    /// off, since off lets kept recordings go.
+    pub fn meeting_keep_audio(&self) -> Option<bool> {
+        let guard = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let value = guard.as_ref()?.setting(MEETING_KEEP_AUDIO_SETTING).ok()?;
+        Some(value.is_some_and(|v| v == "on"))
+    }
+
+    /// Keep live meetings' recordings after their pass, or stop keeping them.
+    pub fn set_meeting_keep_audio(&self, on: bool) -> Result<(), CommandError> {
+        self.set_setting(MEETING_KEEP_AUDIO_SETTING, if on { "on" } else { "" })
+    }
+
+    /// Whether speech models may run on the graphics card: not until the
+    /// person turns it on, and not when nothing can be read.
+    pub fn gpu_allowed(&self) -> bool {
+        self.setting(GPU_ALLOWED_SETTING).as_deref() == Some("on")
+    }
+
+    /// Allow speech models on the graphics card, or stop allowing it.
+    pub fn set_gpu_allowed(&self, allowed: bool) -> Result<(), CommandError> {
+        self.set_setting(GPU_ALLOWED_SETTING, if allowed { "on" } else { "" })
+    }
+
+    /// The models whose first run on the graphics card has not returned
+    /// yet (`gpu.rs`), in order, one entry per loaded instance. Empty when
+    /// none, and when nothing can be read.
+    pub fn gpu_fences(&self) -> Vec<String> {
+        self.setting(GPU_TRIAL_SETTING)
+            .unwrap_or_default()
+            .split(',')
+            .filter(|model| !model.is_empty())
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// Keep the open fences, replacing what was kept. An autocommitted
+    /// write: once this returns the row is in the database's write-ahead
+    /// log, which a crash of this process does not lose. The log is synced
+    /// at each commit too (SQLite's default `synchronous = FULL`, which
+    /// libsqlite3-sys 0.41's bundled build leaves as it is), so an OS crash
+    /// or power loss does not lose it either.
+    pub fn set_gpu_fences(&self, open: &[String]) -> Result<(), CommandError> {
+        self.set_setting(GPU_TRIAL_SETTING, &open.join(","))
+    }
+
+    /// Keep that Macalla turned the graphics card off itself, and why
+    /// (`gpu.rs` names the reasons), for the Models page to say once.
+    pub fn set_gpu_switched_back(&self, reason: &str) -> Result<(), CommandError> {
+        self.set_setting(GPU_SWITCHED_BACK_SETTING, reason)
+    }
+
+    /// Why Macalla turned the graphics card off itself, if it has not said
+    /// so yet, clearing it: given once per switch-back. A clear that fails is
+    /// logged, and the sentence may show again.
+    pub fn take_gpu_switched_back(&self) -> Option<String> {
+        let reason = self
+            .setting(GPU_SWITCHED_BACK_SETTING)
+            .filter(|r| !r.is_empty())?;
+        if let Err(error) = self.set_setting(GPU_SWITCHED_BACK_SETTING, "") {
+            tracing::warn!(%error, "could not clear the graphics card switch-back");
+        }
+        Some(reason)
+    }
+
+    /// How many starts on the graphics card in a row have not ended
+    /// cleanly so far (`gpu.rs`). None when unset or unreadable.
+    pub fn gpu_unclean_starts(&self) -> u32 {
+        self.setting(GPU_UNCLEAN_STARTS_SETTING)
+            .and_then(|count| count.parse().ok())
+            .unwrap_or(0)
+    }
+
+    /// Keep that count, durably, as the fences are.
+    pub fn set_gpu_unclean_starts(&self, count: u32) -> Result<(), CommandError> {
+        self.set_setting(GPU_UNCLEAN_STARTS_SETTING, &count.to_string())
+    }
+
     /// Turn the model's own clean transcript on or off.
     pub fn set_clean_transcript_choice(&self, on: bool) -> Result<(), CommandError> {
         let mut guard = self.0.lock().unwrap_or_else(|p| p.into_inner());
@@ -494,6 +764,74 @@ impl HistoryHandle {
             return Err(HISTORY_OFF_CHOICE.into());
         };
         Ok(store.set_setting(CLEAN_TRANSCRIPT_SETTING, if on { "on" } else { "" })?)
+    }
+
+    /// The meeting pill's remembered top on one screen, kept under `key`
+    /// (`pill_place::setting_key`), or `None` until it is dragged there.
+    pub fn pill_top(&self, key: &str) -> Option<f64> {
+        let guard = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let stored = guard.as_ref()?.setting(key).ok().flatten()?;
+        crate::pill_place::parse_top(&stored)
+    }
+
+    /// Remember the meeting pill's top on one screen.
+    pub fn set_pill_top(&self, key: &str, top: f64) -> Result<(), CommandError> {
+        let mut guard = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(store) = guard.as_mut() else {
+            return Err(HISTORY_OFF_CHOICE.into());
+        };
+        Ok(store.set_setting(key, &top.to_string())?)
+    }
+
+    /// Whether the person skipped the speaker separation download on the
+    /// setup checklist. Not skipped until they do.
+    pub fn separation_skipped(&self) -> bool {
+        let guard = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        guard
+            .as_ref()
+            .and_then(|store| store.setting(SEPARATION_SKIPPED_SETTING).ok().flatten())
+            .is_some_and(|v| v == "on")
+    }
+
+    /// Whether this is the Meetings step's first showing, marking it shown:
+    /// true once ever, false from then on. Checked and written in one lock.
+    pub fn take_separation_offer(&self) -> Result<bool, CommandError> {
+        let mut guard = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(store) = guard.as_mut() else {
+            return Err(HISTORY_OFF_CHOICE.into());
+        };
+        if store.setting(SEPARATION_OFFERED_SETTING)?.as_deref() == Some("on") {
+            return Ok(false);
+        }
+        store.set_setting(SEPARATION_OFFERED_SETTING, "on")?;
+        Ok(true)
+    }
+
+    /// A setting kept in the history file's `meta` table under `key`, for a
+    /// module that owns its own keys, or `None` when it was never set (or
+    /// History is off).
+    pub fn setting(&self, key: &str) -> Option<String> {
+        let guard = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        guard.as_ref()?.setting(key).ok().flatten()
+    }
+
+    /// Keep `value` under `key`; see [`HistoryHandle::setting`].
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<(), CommandError> {
+        let mut guard = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(store) = guard.as_mut() else {
+            return Err(HISTORY_OFF_CHOICE.into());
+        };
+        Ok(store.set_setting(key, value)?)
+    }
+
+    /// Skip the speaker separation download on the setup checklist, or take
+    /// the skip back.
+    pub fn set_separation_skipped(&self, skipped: bool) -> Result<(), CommandError> {
+        let mut guard = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(store) = guard.as_mut() else {
+            return Err(HISTORY_OFF_CHOICE.into());
+        };
+        Ok(store.set_setting(SEPARATION_SKIPPED_SETTING, if skipped { "on" } else { "" })?)
     }
 
     /// Set how long an idle local engine stays loaded: one of
@@ -558,6 +896,7 @@ impl HistoryHandle {
         let Some(store) = guard.as_mut() else {
             return Err(HISTORY_OFF_CHOICE.into());
         };
+        store.set_setting(PENDING_ENGINE_SETTING, "")?;
         store.set_setting(CLOUD_PROVIDER_SETTING, provider)?;
         Ok(store.set_setting(CLOUD_MODEL_SETTING, model.unwrap_or(""))?)
     }
@@ -653,6 +992,33 @@ impl HistoryHandle {
         store.set_setting(CLEANUP_ADDRESS_SETTING, address)?;
         store.set_setting(CLEANUP_MODEL_SETTING, model)?;
         Ok(store.set_setting(CLEANUP_POOL_SETTING, &pool)?)
+    }
+
+    /// The notes model summaries use, or `None` when they use the cleanup
+    /// choice: before anyone chose one, after it was cleared, or when
+    /// History is off.
+    pub fn notes_model_choice(&self) -> Option<NotesModelChoice> {
+        let guard = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let store = guard.as_ref()?;
+        let read = |key| store.setting(key).ok().flatten().unwrap_or_default();
+        let (address, model) = (read(NOTES_ADDRESS_SETTING), read(NOTES_MODEL_SETTING));
+        (!address.is_empty() && !model.is_empty()).then_some(NotesModelChoice { address, model })
+    }
+
+    /// Write summaries with `choice` from now on, or with the cleanup choice
+    /// again for `None`. Both settings in one lock, so a read never pairs one
+    /// choice's address with another's model.
+    pub fn set_notes_model_choice(
+        &self,
+        choice: Option<&NotesModelChoice>,
+    ) -> Result<(), CommandError> {
+        let mut guard = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(store) = guard.as_mut() else {
+            return Err(HISTORY_OFF_CHOICE.into());
+        };
+        let (address, model) = choice.map_or(("", ""), |c| (c.address.as_str(), c.model.as_str()));
+        store.set_setting(NOTES_ADDRESS_SETTING, address)?;
+        Ok(store.set_setting(NOTES_MODEL_SETTING, model)?)
     }
 
     /// The rule in force, as its stored form.
@@ -765,6 +1131,100 @@ pub fn offer_send_again(items: &mut [HistoryItem], held: Option<Recorded>) {
     }
 }
 
+/// How a stored engine id is read as the engine to run now.
+pub(crate) type Resolve<'a> = &'a dyn Fn(&str) -> String;
+
+/// The engine to run now for stored engine id `id`, by the machine's model
+/// store: one whose model the catalogue replaced keeps running while its
+/// file is whole and its replacement's is not, and is the replacement from
+/// the moment that is downloaded
+/// (`macalla_engines::models::current_engine_in`). The store is looked at
+/// only for a replaced id.
+fn shared_engine(id: &str) -> String {
+    macalla_engines::models::current_engine_in(id, &macalla_engines::models::Store::shared())
+        .to_string()
+}
+
+/// The engine id stored under `key`, read through `resolve`. Mapped on
+/// every read rather than rewritten once: there is no migration to run,
+/// order or record, a store that cannot be written still reads right, the
+/// same stored value follows the model files as they change, and the value
+/// as the person chose it stays where it was. History rows keep the engine
+/// that produced them; only these settings are read this way.
+fn stored_engine(
+    store: &SqliteHistory,
+    key: &str,
+    resolve: Resolve<'_>,
+) -> macalla_core::Result<Option<String>> {
+    Ok(store.setting(key)?.map(|id| resolve(&id)))
+}
+
+/// Settings only a person's own choice writes. Any one stored, even empty
+/// (the device card's way of storing the system default), means this
+/// install was used before.
+const USER_STATE_SETTINGS: &[&str] = &[
+    ENGINE_SETTING,
+    DEVICE_SETTING,
+    SHORTCUT_SETTING,
+    Retention::SETTING,
+    CLOUD_PROVIDER_SETTING,
+    CLEANUP_KIND_SETTING,
+    UNLOAD_SETTING,
+    CLEAN_TRANSCRIPT_SETTING,
+];
+
+/// Mark the Meetings step's one automatic start as had when this install
+/// was used before: the store holds a kept dictation or a choice in
+/// [`USER_STATE_SETTINGS`], or an engine's model is already on disk
+/// (`engine_model_installed`). The start belongs to the first onboarding
+/// only, and someone who used Macalla before the step existed has had
+/// theirs; a checklist that comes back for them (a permission reset) must
+/// not start a download by itself. An empty store is left as it is.
+///
+/// It errs toward not downloading: a reinstall that wiped Macalla's data
+/// but kept its permission grants can be marked as used on its second
+/// launch, and then waits for the step's Download button. That is accepted.
+fn mark_existing_install(
+    store: &mut SqliteHistory,
+    engine_model_installed: &dyn Fn() -> bool,
+) -> macalla_core::Result<()> {
+    if store.setting(SEPARATION_OFFERED_SETTING)?.is_some() {
+        return Ok(());
+    }
+    let mut used = !store.list(1)?.is_empty();
+    for key in USER_STATE_SETTINGS {
+        used = used || store.setting(key)?.is_some();
+    }
+    // Last: the only check that looks outside the store.
+    used = used || engine_model_installed();
+    if used {
+        store.set_setting(SEPARATION_OFFERED_SETTING, "on")?;
+    }
+    Ok(())
+}
+
+/// Whether any engine's model is installed in the shared model store. The
+/// speaker separation model does not count: the Meetings step never starts
+/// its download when it is already here.
+fn engine_model_installed() -> bool {
+    use macalla_engines::models::{Store, REPLACED};
+    engine_model_installed_in(&Store::shared(), REPLACED)
+}
+
+/// [`engine_model_installed`] for `store`: a catalogue engine's model, or a
+/// replaced one's (`replaced`) left from before, whole.
+fn engine_model_installed_in(
+    store: &macalla_engines::models::Store,
+    replaced: &[macalla_engines::models::Replaced],
+) -> bool {
+    use macalla_engines::models::{self, ModelStatus, Purpose};
+    models::catalogue()
+        .iter()
+        .chain(replaced.iter().map(|r| &r.old))
+        .filter(|spec| spec.purpose() == Purpose::Transcription)
+        .any(|spec| matches!(store.status(spec), ModelStatus::Installed(_)))
+}
+
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -808,6 +1268,362 @@ mod tests {
 
     fn handle() -> HistoryHandle {
         HistoryHandle::from_store(SqliteHistory::in_memory().unwrap())
+    }
+
+    #[test]
+    fn the_pills_top_is_remembered_per_screen() {
+        let h = handle();
+        assert_eq!(h.pill_top("pill_top:A@1512x982"), None);
+        h.set_pill_top("pill_top:A@1512x982", 312.5).unwrap();
+        h.set_pill_top("pill_top:B@2560x1440", 90.0).unwrap();
+        assert_eq!(h.pill_top("pill_top:A@1512x982"), Some(312.5));
+        assert_eq!(h.pill_top("pill_top:B@2560x1440"), Some(90.0));
+        h.set_pill_top("pill_top:A@1512x982", 40.0).unwrap();
+        assert_eq!(h.pill_top("pill_top:A@1512x982"), Some(40.0));
+    }
+
+    #[test]
+    fn the_pills_top_is_not_kept_without_a_store() {
+        let h = HistoryHandle::unopened_for_test();
+        assert_eq!(h.pill_top("pill_top:A@1512x982"), None);
+        assert!(h.set_pill_top("pill_top:A@1512x982", 1.0).is_err());
+    }
+
+    #[test]
+    fn the_separation_skip_is_off_until_set_and_can_be_taken_back() {
+        let h = handle();
+        assert!(!h.separation_skipped());
+        h.set_separation_skipped(true).unwrap();
+        assert!(h.separation_skipped());
+        h.set_separation_skipped(false).unwrap();
+        assert!(!h.separation_skipped());
+    }
+
+    #[test]
+    fn meeting_recordings_are_not_kept_until_turned_on_and_can_be_turned_off() {
+        let h = handle();
+        assert_eq!(h.setting("meeting_keep_audio"), None, "never set");
+        assert_eq!(h.meeting_keep_audio(), Some(false));
+        h.set_meeting_keep_audio(true).unwrap();
+        assert_eq!(h.meeting_keep_audio(), Some(true));
+        assert_eq!(h.setting("meeting_keep_audio").as_deref(), Some("on"));
+        h.set_meeting_keep_audio(false).unwrap();
+        assert_eq!(h.meeting_keep_audio(), Some(false));
+        assert!(HistoryHandle::unopened_for_test()
+            .set_meeting_keep_audio(true)
+            .is_err());
+        assert_eq!(
+            HistoryHandle::unopened_for_test().meeting_keep_audio(),
+            None,
+            "a History that cannot say is not off"
+        );
+    }
+
+    #[test]
+    fn the_graphics_card_is_not_used_until_turned_on_and_can_be_turned_off_again() {
+        let h = handle();
+        assert_eq!(h.setting("gpu_allowed"), None, "never set");
+        assert!(!h.gpu_allowed());
+        h.set_gpu_allowed(true).unwrap();
+        assert!(h.gpu_allowed());
+        assert_eq!(h.setting("gpu_allowed").as_deref(), Some("on"));
+        h.set_gpu_allowed(false).unwrap();
+        assert!(!h.gpu_allowed());
+        let unopened = HistoryHandle::unopened_for_test();
+        assert!(unopened.set_gpu_allowed(true).is_err());
+        assert!(
+            !unopened.gpu_allowed(),
+            "nothing stored reads as not allowed"
+        );
+    }
+
+    #[test]
+    fn the_graphics_card_fences_are_kept_as_a_list() {
+        let h = handle();
+        assert!(h.gpu_fences().is_empty(), "never set");
+        h.set_gpu_fences(&["nemotron-3-diarization".into(), "parakeet".into()])
+            .unwrap();
+        assert_eq!(h.gpu_fences(), ["nemotron-3-diarization", "parakeet"]);
+        assert_eq!(
+            h.setting("gpu_trial").as_deref(),
+            Some("nemotron-3-diarization,parakeet")
+        );
+        h.set_gpu_fences(&[]).unwrap();
+        assert!(h.gpu_fences().is_empty());
+        h.set_setting("gpu_trial", "pending").unwrap();
+        assert_eq!(
+            h.gpu_fences(),
+            ["pending"],
+            "an earlier build's marker is open too"
+        );
+        let unopened = HistoryHandle::unopened_for_test();
+        assert!(
+            unopened.set_gpu_fences(&["parakeet".into()]).is_err(),
+            "a fence that cannot be kept says so"
+        );
+        assert!(unopened.gpu_fences().is_empty());
+    }
+
+    /// The fences are there for a process that never closed its store: one
+    /// that crashed. The first handle is leaked, not dropped, so SQLite never
+    /// closes or checkpoints it, and the second reads what the first wrote.
+    #[test]
+    fn the_graphics_card_fences_outlive_a_process_that_never_closed_its_store() {
+        let dir = std::env::temp_dir().join(format!(
+            "macalla-gpu-trial-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(FILE_NAME);
+        let crashed = HistoryHandle::from_store(SqliteHistory::open(&path).unwrap());
+        crashed.set_gpu_allowed(true).unwrap();
+        crashed.set_gpu_fences(&["parakeet".into()]).unwrap();
+        std::mem::forget(crashed);
+        let next = HistoryHandle::from_store(SqliteHistory::open(&path).unwrap());
+        assert!(next.gpu_allowed());
+        assert_eq!(next.gpu_fences(), ["parakeet"]);
+        drop(next);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_graphics_card_switch_back_is_said_once_with_its_reason() {
+        let h = handle();
+        assert_eq!(h.take_gpu_switched_back(), None, "never switched back");
+        h.set_gpu_switched_back("unclean").unwrap();
+        assert_eq!(h.take_gpu_switched_back().as_deref(), Some("unclean"));
+        assert_eq!(h.take_gpu_switched_back(), None, "said once");
+        assert_eq!(
+            HistoryHandle::unopened_for_test().take_gpu_switched_back(),
+            None
+        );
+    }
+
+    #[test]
+    fn the_unclean_starts_on_the_graphics_card_are_counted() {
+        let h = handle();
+        assert_eq!(h.gpu_unclean_starts(), 0, "never set");
+        h.set_gpu_unclean_starts(2).unwrap();
+        assert_eq!(h.gpu_unclean_starts(), 2);
+        assert_eq!(h.setting("gpu_unclean_starts").as_deref(), Some("2"));
+        h.set_setting("gpu_unclean_starts", "x").unwrap();
+        assert_eq!(h.gpu_unclean_starts(), 0, "unreadable reads as none");
+        assert!(HistoryHandle::unopened_for_test()
+            .set_gpu_unclean_starts(1)
+            .is_err());
+    }
+
+    #[test]
+    fn the_separation_offer_is_taken_once_ever() {
+        let h = handle();
+        assert!(h.take_separation_offer().unwrap());
+        assert!(!h.take_separation_offer().unwrap());
+        assert!(!h.take_separation_offer().unwrap());
+    }
+
+    #[test]
+    fn an_install_with_an_earlier_dictation_never_has_the_first_offer() {
+        let mut store = SqliteHistory::in_memory().unwrap();
+        store
+            .record(entry_from(&dictation("before"), "apple-speech", now_ms()))
+            .unwrap();
+        let h = HistoryHandle::from_store(store);
+        assert!(!h.take_separation_offer().unwrap());
+    }
+
+    #[test]
+    fn an_install_with_a_stored_choice_never_has_the_first_offer() {
+        for key in [
+            ENGINE_SETTING,
+            DEVICE_SETTING,
+            SHORTCUT_SETTING,
+            Retention::SETTING,
+            CLOUD_PROVIDER_SETTING,
+            CLEANUP_KIND_SETTING,
+            UNLOAD_SETTING,
+            CLEAN_TRANSCRIPT_SETTING,
+        ] {
+            let mut store = SqliteHistory::in_memory().unwrap();
+            // Empty counts: it is how the device card stores the default.
+            store.set_setting(key, "").unwrap();
+            let h = HistoryHandle::from_store(store);
+            assert!(!h.take_separation_offer().unwrap(), "{key}");
+        }
+    }
+
+    #[test]
+    fn an_install_with_an_engine_model_on_disk_never_has_the_first_offer() {
+        let store = SqliteHistory::in_memory().unwrap();
+        let h = HistoryHandle::from_store_with(store, &|| true);
+        assert!(!h.take_separation_offer().unwrap());
+        let store = SqliteHistory::in_memory().unwrap();
+        let h = HistoryHandle::from_store_with(store, &|| false);
+        assert!(
+            h.take_separation_offer().unwrap(),
+            "nothing on disk: a fresh install"
+        );
+    }
+
+    #[test]
+    fn a_fresh_install_has_the_first_offer_once_even_after_choosing() {
+        let h = handle();
+        h.choose_local("apple-speech").unwrap();
+        assert!(h.take_separation_offer().unwrap());
+        assert!(!h.take_separation_offer().unwrap());
+    }
+
+    #[test]
+    fn a_pending_engine_is_kept_and_chosen_once_when_its_own_model_lands() {
+        let h = handle();
+        assert_eq!(h.pending_engine(), None);
+        h.set_pending_engine("parakeet").unwrap();
+        assert_eq!(h.pending_engine().as_deref(), Some("parakeet"));
+        assert!(
+            !h.choose_pending("whisper").unwrap(),
+            "another model landed"
+        );
+        assert_eq!(h.engine_choice(), None);
+        assert!(h.choose_pending("parakeet").unwrap());
+        assert_eq!(h.engine_choice().as_deref(), Some("parakeet"));
+        assert_eq!(h.pending_engine(), None);
+        assert!(!h.choose_pending("parakeet").unwrap(), "chosen once");
+        assert!(
+            !h.choose_pending("").unwrap(),
+            "no engine runs on that model"
+        );
+    }
+
+    #[test]
+    fn a_pending_engine_outlives_the_handle_that_set_it() {
+        let dir = std::env::temp_dir().join(format!(
+            "macalla-pending-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(FILE_NAME);
+        HistoryHandle::from_store(SqliteHistory::open(&path).unwrap())
+            .set_pending_engine("parakeet")
+            .unwrap();
+        let later = HistoryHandle::from_store(SqliteHistory::open(&path).unwrap());
+        assert_eq!(later.pending_engine().as_deref(), Some("parakeet"));
+        assert!(later.choose_pending("parakeet").unwrap());
+        drop(later);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn any_other_choice_clears_the_pending_engine_so_a_late_landing_changes_nothing() {
+        let h = handle();
+        h.set_pending_engine("parakeet").unwrap();
+        h.choose_local("apple-speech").unwrap();
+        assert_eq!(h.pending_engine(), None);
+        assert!(!h.choose_pending("parakeet").unwrap());
+        assert_eq!(h.engine_choice().as_deref(), Some("apple-speech"));
+
+        h.set_pending_engine("parakeet").unwrap();
+        h.set_cloud_choice("openai", None).unwrap();
+        assert_eq!(h.pending_engine(), None);
+    }
+
+    /// The raw value stored under `key`, as written.
+    fn stored(h: &HistoryHandle, key: &str) -> Option<String> {
+        let guard = h.0.lock().unwrap();
+        guard.as_ref().unwrap().setting(key).unwrap()
+    }
+
+    #[test]
+    fn a_stored_choice_of_a_replaced_model_runs_it_until_its_replacement_is_here() {
+        let (table, store, dir) = crate::models::small_replaced("history-replaced");
+        let (old, by) = (&table[0].old, &table[0].by);
+        let resolve =
+            |id: &str| macalla_engines::models::current_engine_among(id, &store, table).to_string();
+        let h = handle();
+        h.choose_local("whisper-medium").unwrap();
+        // No file of either: the replacement, which needs its download.
+        assert_eq!(
+            h.engine_choice_with(&resolve).as_deref(),
+            Some("whisper-large-v3-turbo")
+        );
+        std::fs::write(store.path_for(old), vec![0u8; old.bytes as usize]).unwrap();
+        assert_eq!(
+            h.engine_choice_with(&resolve).as_deref(),
+            Some("whisper-medium"),
+            "kept running"
+        );
+        std::fs::write(store.path_for(by), vec![0u8; by.bytes as usize]).unwrap();
+        assert_eq!(
+            h.engine_choice_with(&resolve).as_deref(),
+            Some("whisper-large-v3-turbo")
+        );
+        assert_eq!(
+            stored(&h, ENGINE_SETTING).as_deref(),
+            Some("whisper-medium"),
+            "never rewritten"
+        );
+        // Any other engine id reads as itself.
+        h.choose_local("whisper-medium.en").unwrap();
+        assert_eq!(
+            h.engine_choice_with(&resolve).as_deref(),
+            Some("whisper-medium.en")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_replaced_model_left_waiting_waits_as_its_replacement() {
+        let (table, store, dir) = crate::models::small_replaced("history-pending");
+        let resolve =
+            |id: &str| macalla_engines::models::current_engine_among(id, &store, table).to_string();
+        let h = handle();
+        h.set_pending_engine("whisper-medium").unwrap();
+        assert_eq!(
+            h.pending_engine_with(&resolve).as_deref(),
+            Some("whisper-large-v3-turbo")
+        );
+        assert!(h
+            .choose_pending_with("whisper-large-v3-turbo", &resolve)
+            .unwrap());
+        assert_eq!(
+            h.engine_choice_with(&resolve).as_deref(),
+            Some("whisper-large-v3-turbo")
+        );
+        assert_eq!(h.pending_engine_with(&resolve), None);
+
+        h.set_pending_engine("whisper-medium").unwrap();
+        h.forget_pending_with("whisper-large-v3-turbo", &resolve)
+            .unwrap();
+        assert_eq!(h.pending_engine_with(&resolve), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_leftover_replaced_model_file_counts_as_an_engine_model_on_disk() {
+        let (table, store, dir) = crate::models::small_replaced("history-installed");
+        assert!(!engine_model_installed_in(&store, table));
+        let old = &table[0].old;
+        std::fs::write(store.path_for(old), vec![0u8; old.bytes as usize]).unwrap();
+        assert!(engine_model_installed_in(&store, table));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_dictation_kept_under_a_replaced_model_keeps_its_engine() {
+        let h = handle();
+        h.record(&dictation("before"), "whisper-medium");
+        let engines: Vec<String> = h.entries_for_test().into_iter().map(|e| e.engine).collect();
+        assert_eq!(engines, ["whisper-medium"]);
+    }
+
+    #[test]
+    fn forgetting_a_pending_engine_touches_only_that_engine() {
+        let h = handle();
+        h.set_pending_engine("parakeet").unwrap();
+        h.forget_pending("whisper").unwrap();
+        assert_eq!(h.pending_engine().as_deref(), Some("parakeet"));
+        h.forget_pending("parakeet").unwrap();
+        assert_eq!(h.pending_engine(), None);
     }
 
     #[test]
@@ -971,6 +1787,53 @@ mod tests {
                 model: Some("openai/gpt-transcribe".to_string()),
             })
         );
+    }
+
+    #[test]
+    fn a_notes_model_is_unset_until_chosen_and_clearing_it_forgets_it() {
+        let h = handle();
+        assert_eq!(h.notes_model_choice(), None);
+        let choice = NotesModelChoice {
+            address: "http://localhost:11434".to_string(),
+            model: "hf.co/unsloth/Qwen3.5-4B-GGUF:Q4_K_M".to_string(),
+        };
+        h.set_notes_model_choice(Some(&choice)).unwrap();
+        assert_eq!(h.notes_model_choice(), Some(choice));
+        // Its own keys: the cleanup choice is not touched.
+        assert_eq!(h.cleanup_choice(), CleanupChoice::Off);
+        h.set_notes_model_choice(None).unwrap();
+        assert_eq!(h.notes_model_choice(), None);
+    }
+
+    #[test]
+    fn a_notes_model_choice_and_a_cleanup_choice_are_kept_apart() {
+        let h = handle();
+        h.set_cleanup_choice(&CleanupChoice::Server {
+            address: "http://localhost:11434".to_string(),
+            model: "granite4.1:3b".to_string(),
+        })
+        .unwrap();
+        let notes = NotesModelChoice {
+            address: "http://192.0.2.10:11434".to_string(),
+            model: "hf.co/google/gemma-4-E4B-it-qat-q4_0-gguf:latest".to_string(),
+        };
+        h.set_notes_model_choice(Some(&notes)).unwrap();
+        assert_eq!(
+            h.cleanup_choice(),
+            CleanupChoice::Server {
+                address: "http://localhost:11434".to_string(),
+                model: "granite4.1:3b".to_string(),
+            }
+        );
+        h.set_cleanup_choice(&CleanupChoice::Off).unwrap();
+        assert_eq!(h.notes_model_choice(), Some(notes));
+    }
+
+    #[test]
+    fn an_unopened_history_has_no_notes_model_and_cannot_keep_one() {
+        let h = HistoryHandle::unopened_for_test();
+        assert_eq!(h.notes_model_choice(), None);
+        assert!(h.set_notes_model_choice(None).is_err());
     }
 
     #[test]

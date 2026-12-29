@@ -27,7 +27,8 @@ use ureq::ResponseExt;
 pub struct ModelSpec {
     /// Stable id, used by the engines and the CLI.
     pub id: &'static str,
-    /// The registry id of the engine that runs on it.
+    /// The registry id of the engine that runs on it. Empty for a model no
+    /// engine runs on ([`Purpose::SpeakerSeparation`]).
     pub engine: &'static str,
     /// Plain name for a card.
     pub name: &'static str,
@@ -69,9 +70,35 @@ pub enum Family {
     CohereV2,
     /// Voxtral Mini 4B Realtime, transcribe.cpp's `voxtral_realtime`.
     Voxtral,
+    /// Nemotron 3 Diarization: tells voices apart, writes no words.
+    NemotronDiarization,
+}
+
+/// What a model is for. Only a transcription model is an engine: the
+/// registry, and so every engine picker and engine choice, lists those alone.
+/// The fields that describe an engine (`engine`, `engine_name`, `blurb`,
+/// `languages`) are empty on any other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Purpose {
+    /// Turns speech into text.
+    Transcription,
+    /// Says which voice spoke when, as a meeting's speakers.
+    SpeakerSeparation,
 }
 
 impl ModelSpec {
+    /// What the model is for, which its family decides.
+    pub fn purpose(&self) -> Purpose {
+        match self.family {
+            Family::NemotronDiarization => Purpose::SpeakerSeparation,
+            Family::Parakeet
+            | Family::Nemotron
+            | Family::Whisper
+            | Family::CohereV2
+            | Family::Voxtral => Purpose::Transcription,
+        }
+    }
+
     /// Size for a card, in whole megabytes.
     pub fn megabytes(&self) -> u64 {
         self.bytes / 1_000_000
@@ -187,10 +214,11 @@ const WHISPER_LANGUAGES: &[&str] = &[
     "vi", "yi", "yo", "zh",
 ];
 
-// The three Whisper files were evaluated on 2026-09-10 (docs/benchmarks.md,
+// The small.en, medium.en and medium files were evaluated on 2026-09-10 (docs/benchmarks.md,
 // "Canary 180M Flash and Whisper, the small models"). OpenAI's Whisper
 // repository on GitHub is MIT; the model cards on Hugging Face, OpenAI's and
-// handy-computer's alike, declare Apache-2.0, and the files come from there.
+// handy-computer's alike, declare Apache-2.0, and the files come from there
+// (large-v3-turbo, below, is MIT).
 // Apache-2.0 asks for its licence and notices when the model is distributed;
 // Macalla fetches the published file, and credits it in About regardless.
 
@@ -241,8 +269,10 @@ pub const WHISPER_MEDIUM_EN: ModelSpec = ModelSpec {
             over loud background noise. An 831 MB download.",
 };
 
-/// Whisper medium, Q8_0: 99 languages by its own list. Only German, French,
-/// Spanish and Italian have been measured, all four of them Parakeet languages.
+/// Whisper medium, Q8_0: 99 languages by its own list. No longer offered:
+/// Whisper large-v3-turbo took its place ([`REPLACED`]). Kept so a stored
+/// choice of it is read as turbo, and so its file, still on a person's disk,
+/// can be named and removed.
 pub const WHISPER_MEDIUM: ModelSpec = ModelSpec {
     id: "whisper-medium",
     engine: "whisper-medium",
@@ -265,6 +295,120 @@ pub const WHISPER_MEDIUM: ModelSpec = ModelSpec {
             dictionary. Slower, and can write a stray phrase over loud background noise. An \
             831 MB download.",
 };
+
+/// The 100 languages Whisper large-v3-turbo reports about itself: the 99
+/// of [`WHISPER_LANGUAGES`] and Cantonese (`yue`).
+const WHISPER_TURBO_LANGUAGES: &[&str] = &[
+    "af", "am", "ar", "as", "az", "ba", "be", "bg", "bn", "bo", "br", "bs", "ca", "cs", "cy", "da",
+    "de", "el", "en", "es", "et", "eu", "fa", "fi", "fo", "fr", "gl", "gu", "haw", "ha", "he",
+    "hi", "hr", "ht", "hu", "hy", "id", "is", "it", "ja", "jw", "ka", "kk", "km", "kn", "ko", "la",
+    "lb", "ln", "lo", "lt", "lv", "mg", "mi", "mk", "ml", "mn", "mr", "ms", "mt", "my", "ne", "nl",
+    "nn", "no", "oc", "pa", "pl", "ps", "pt", "ro", "ru", "sa", "sd", "si", "sk", "sl", "sn", "so",
+    "sq", "sr", "su", "sv", "sw", "ta", "te", "tg", "th", "tk", "tl", "tr", "tt", "uk", "ur", "uz",
+    "vi", "yi", "yo", "yue", "zh",
+];
+
+/// Whisper large-v3-turbo, Q8_0: 100 languages by its own list, in Whisper
+/// medium's place. Measured on 2026-12-23 (docs/benchmarks.md, "Whisper
+/// large-v3-turbo, Whisper medium and Moonshine v2"): on the English
+/// fixtures as accurate as medium or better, about the same compute, half
+/// the peak footprint. Other languages not measured. Unlike the other
+/// Whisper files, both OpenAI's model card and handy-computer's conversion
+/// declare MIT, and the conversion ships a LICENSE and a NOTICE.
+pub const WHISPER_LARGE_V3_TURBO: ModelSpec = ModelSpec {
+    id: "whisper-large-v3-turbo",
+    engine: "whisper-large-v3-turbo",
+    name: "Whisper large-v3-turbo",
+    file: "whisper-large-v3-turbo-Q8_0.gguf",
+    url: "https://huggingface.co/handy-computer/whisper-large-v3-turbo-gguf/resolve/main/whisper-large-v3-turbo-Q8_0.gguf",
+    sha256: "257aa7ec9121c22c167d5e2c49e3e76b4ba0e6e27ebc13074eba0a80f8190220",
+    bytes: 886_381_728,
+    licence: "MIT",
+    attribution: "Whisper large-v3-turbo by OpenAI (huggingface.co/openai/whisper-large-v3-turbo), \
+                  converted to GGUF and quantised to Q8_0 by handy-computer \
+                  (huggingface.co/handy-computer/whisper-large-v3-turbo-gguf). Licensed under \
+                  MIT. Macalla uses the file unmodified.",
+    family: Family::Whisper,
+    languages: WHISPER_TURBO_LANGUAGES,
+    engine_name: "Whisper Large v3 Turbo",
+    group: "OpenAI",
+    blurb: "100 languages, including many Parakeet does not speak. Tested here in English, \
+            German, French, Spanish, Italian and Polish. It listens for the words in your \
+            dictionary. An 886 MB download.",
+};
+
+/// A model the catalogue no longer offers, and the one offered in its place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Replaced {
+    /// The model as it was offered: its id and engine id are what a stored
+    /// choice may still name, its file what may still be on disk.
+    pub old: ModelSpec,
+    /// The catalogue model that took its place.
+    pub by: ModelSpec,
+}
+
+/// Every model replaced so far. Neither half is downloaded by itself. A
+/// stored choice of `old` keeps running on `old` while its file is here and
+/// `by`'s is not, and runs `by` from the moment `by` is downloaded
+/// ([`current_engine_in`]); the registry opens `old` as a hidden engine
+/// meanwhile ([`kept_replaced_in`]), never listed and never offered for
+/// download. `old`'s file is shown so the person can remove it; nothing
+/// removes it by itself.
+pub const REPLACED: &[Replaced] = &[Replaced {
+    old: WHISPER_MEDIUM,
+    by: WHISPER_LARGE_V3_TURBO,
+}];
+
+/// The replacement record for model `id`, if the catalogue replaced it.
+pub fn replaced(id: &str) -> Option<&'static Replaced> {
+    REPLACED.iter().find(|r| r.old.id == id)
+}
+
+/// The engine to run for a stored engine id, given what `store` holds: for
+/// an engine whose model was replaced, the old one while its file is whole
+/// here and the replacement's is not, the replacement otherwise; any other
+/// id as it is. The store is looked at only for a replaced id.
+pub fn current_engine_in<'a>(engine: &'a str, store: &Store) -> &'a str {
+    current_engine_among(engine, store, REPLACED)
+}
+
+/// [`current_engine_in`] over `table` instead of [`REPLACED`], for a test.
+pub fn current_engine_among<'a>(
+    engine: &'a str,
+    store: &Store,
+    table: &'static [Replaced],
+) -> &'a str {
+    let Some(r) = table
+        .iter()
+        .find(|r| !engine.is_empty() && r.old.engine == engine)
+    else {
+        return engine;
+    };
+    if store.installed(&r.by).is_none() && store.installed(&r.old).is_some() {
+        r.old.engine
+    } else {
+        r.by.engine
+    }
+}
+
+/// The replaced model engine `engine` runs on, when its file is whole in
+/// `store`: the registry still opens it, as a hidden engine.
+pub fn kept_replaced_in(engine: &str, store: &Store) -> Option<&'static ModelSpec> {
+    kept_replaced_among(engine, store, REPLACED)
+}
+
+/// [`kept_replaced_in`] over `table` instead of [`REPLACED`], for a test.
+pub fn kept_replaced_among(
+    engine: &str,
+    store: &Store,
+    table: &'static [Replaced],
+) -> Option<&'static ModelSpec> {
+    table
+        .iter()
+        .find(|r| !engine.is_empty() && r.old.engine == engine)
+        .map(|r| &r.old)
+        .filter(|old| store.installed(old).is_some())
+}
 
 // Cohere Transcribe 2, released by Cohere on 2026-12-07 under Apache-2.0 and
 // ported by handy-computer to transcribe.cpp 0.6.0, validated there against
@@ -363,8 +507,36 @@ const VOXTRAL_LANGUAGES: &[&str] = &[
     "en", "fr", "es", "de", "ru", "zh", "ja", "it", "pt", "nl", "ar", "hi", "ko",
 ];
 
-/// Every model this build knows how to fetch, in the order the Engine card
-/// lists them.
+/// Nemotron 3 Diarization, Q8_0: tells apart up to eight voices on a
+/// meeting's other side (`separation.rs`). Evaluated against three other
+/// separators (MODELS.md, "Speaker separation"). Not a transcription engine:
+/// an optional download for meetings, never offered as an engine.
+pub const NEMOTRON_DIARIZATION: ModelSpec = ModelSpec {
+    id: "nemotron-3-diarization",
+    engine: "",
+    name: "Nemotron 3 Diarization",
+    file: "Nemotron-3-Diarization-Q8_0.gguf",
+    url: "https://huggingface.co/handy-computer/Nemotron-3-Diarization-gguf/resolve/main/Nemotron-3-Diarization-Q8_0.gguf",
+    sha256: "8bb6dbb3de10c94f2b413e83e0219f6a7c4a86e3a9be3074e2b46e17b9770028",
+    bytes: 108_664_384,
+    licence: "OpenMDW-1.1",
+    // As for Nemotron 3.5 ASR: OpenMDW-1.1 conditions bind whoever
+    // distributes the model, and Macalla fetches the published file, but
+    // credits it in About all the same.
+    attribution: "Nemotron 3 Diarization by NVIDIA \
+                  (huggingface.co/nvidia/Nemotron-3-Diarization), published as GGUF \
+                  by handy-computer (huggingface.co/handy-computer/Nemotron-3-Diarization-gguf). \
+                  Licensed under OpenMDW-1.1. Macalla uses the file unmodified.",
+    family: Family::NemotronDiarization,
+    languages: &[],
+    engine_name: "",
+    group: "NVIDIA",
+    blurb: "",
+};
+
+/// Every model this build knows how to fetch: the engines' in the order the
+/// Engine card lists them, then any model that is not an engine's (see
+/// [`Purpose`]).
 ///
 /// Voxtral Realtime is listed on macOS only: on a CPU alone it took 13.1 s
 /// of compute for 10.1 s of speech, so off macOS, where Macalla runs on the
@@ -375,11 +547,12 @@ pub fn catalogue() -> &'static [ModelSpec] {
         NEMOTRON_STREAMING,
         WHISPER_SMALL_EN,
         WHISPER_MEDIUM_EN,
-        WHISPER_MEDIUM,
+        WHISPER_LARGE_V3_TURBO,
         COHERE_TRANSCRIBE_2_NANO,
         COHERE_TRANSCRIBE_2,
         #[cfg(target_os = "macos")]
         VOXTRAL_REALTIME,
+        NEMOTRON_DIARIZATION,
     ]
 }
 
@@ -843,8 +1016,10 @@ fn wait(duration: Duration, cancel: &AtomicBool) -> bool {
 /// Returns how long it took.
 pub fn warm(spec: &ModelSpec) -> Result<std::time::Duration> {
     let started = std::time::Instant::now();
-    let engine = crate::registry::open(spec.engine, "en")?;
-    drop(engine);
+    match spec.purpose() {
+        Purpose::Transcription => drop(crate::registry::open(spec.engine, "en")?),
+        Purpose::SpeakerSeparation => warm_separator(spec)?,
+    }
     let took = started.elapsed();
     tracing::info!(
         model = spec.id,
@@ -852,6 +1027,57 @@ pub fn warm(spec: &ModelSpec) -> Result<std::time::Duration> {
         "model warmed"
     );
     Ok(took)
+}
+
+#[cfg(feature = "engine-transcribe")]
+fn warm_separator(spec: &ModelSpec) -> Result<()> {
+    let path = Store::shared()
+        .installed(spec)
+        .ok_or_else(|| Error::Model(format!("{} is not in the store", spec.name)))?;
+    drop(crate::separation::NemotronSeparator::load(&path)?);
+    Ok(())
+}
+
+#[cfg(not(feature = "engine-transcribe"))]
+fn warm_separator(spec: &ModelSpec) -> Result<()> {
+    Err(Error::Model(format!(
+        "{} needs transcribe.cpp, which is not compiled into this build",
+        spec.name
+    )))
+}
+
+/// Whether this build can run the speaker separation model at all, installed
+/// or not: only with transcribe.cpp compiled in.
+pub const fn separation_compiled_in() -> bool {
+    cfg!(feature = "engine-transcribe")
+}
+
+/// Where the installed [`NEMOTRON_DIARIZATION`] model is, for a caller that
+/// keeps one loaded separator per model file. `None` when it is not
+/// installed, and in a build without transcribe.cpp, which cannot load it.
+pub fn separator_model() -> Option<PathBuf> {
+    if separation_compiled_in() {
+        Store::shared().installed(&NEMOTRON_DIARIZATION)
+    } else {
+        None
+    }
+}
+
+/// The speaker separator on the model at `path` ([`separator_model`]),
+/// loaded; the caller keeps it.
+#[cfg(feature = "engine-transcribe")]
+pub fn open_separator(path: &Path) -> Result<Box<dyn macalla_core::speakers::SpeakerSeparator>> {
+    Ok(Box::new(crate::separation::NemotronSeparator::load(path)?))
+}
+
+/// The speaker separator on the model at `path`: never, in a build without
+/// transcribe.cpp.
+#[cfg(not(feature = "engine-transcribe"))]
+pub fn open_separator(path: &Path) -> Result<Box<dyn macalla_core::speakers::SpeakerSeparator>> {
+    Err(Error::Model(format!(
+        "{} needs transcribe.cpp, which is not compiled into this build",
+        path.display()
+    )))
 }
 
 fn hash_file(path: &Path) -> Result<Sha256> {
@@ -884,7 +1110,7 @@ fn rehost(url: &str, mirror: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -905,7 +1131,7 @@ mod tests {
         assert_eq!(PARAKEET_TDT_V3.language_for("pt_BR"), Some("pt"));
         assert_eq!(PARAKEET_TDT_V3.language_for("ja-JP"), None);
         assert_eq!(PARAKEET_TDT_V3.language_for(""), None);
-        assert_eq!(WHISPER_MEDIUM.language_for("ja-JP"), Some("ja"));
+        assert_eq!(WHISPER_LARGE_V3_TURBO.language_for("ja-JP"), Some("ja"));
         assert_eq!(WHISPER_SMALL_EN.language_for("en-US"), Some("en"));
         assert_eq!(
             WHISPER_SMALL_EN.language_for("de-DE"),
@@ -919,6 +1145,20 @@ mod tests {
         let mut ids = std::collections::HashSet::new();
         for m in catalogue() {
             assert!(ids.insert(m.id), "{} is listed twice", m.id);
+            // Only a transcription model names an engine, and every one does.
+            assert_eq!(
+                m.engine.is_empty(),
+                m.purpose() != Purpose::Transcription,
+                "{}: engine {:?} for a {:?} model",
+                m.id,
+                m.engine,
+                m.purpose()
+            );
+        }
+        for m in catalogue()
+            .iter()
+            .filter(|m| m.purpose() == Purpose::Transcription)
+        {
             assert!(!m.languages.is_empty(), "{} speaks nothing", m.id);
             // The card's size is written by hand, so hold it to the file's.
             assert!(
@@ -929,8 +1169,190 @@ mod tests {
                 m.megabytes()
             );
         }
-        let engines: std::collections::HashSet<_> = catalogue().iter().map(|m| m.engine).collect();
-        assert_eq!(engines.len(), catalogue().len(), "one engine per model");
+        let transcription: Vec<_> = catalogue()
+            .iter()
+            .filter(|m| m.purpose() == Purpose::Transcription)
+            .collect();
+        let engines: std::collections::HashSet<_> =
+            transcription.iter().map(|m| m.engine).collect();
+        assert_eq!(engines.len(), transcription.len(), "one engine per model");
+    }
+
+    #[test]
+    fn the_speaker_separation_model_is_pinned_to_its_published_file() {
+        let m = find("nemotron-3-diarization").expect("in the catalogue");
+        assert_eq!(*m, NEMOTRON_DIARIZATION);
+        assert_eq!(m.purpose(), Purpose::SpeakerSeparation);
+        assert_eq!(m.name, "Nemotron 3 Diarization");
+        assert_eq!(m.file, "Nemotron-3-Diarization-Q8_0.gguf");
+        assert_eq!(
+            m.url,
+            "https://huggingface.co/handy-computer/Nemotron-3-Diarization-gguf/resolve/main/Nemotron-3-Diarization-Q8_0.gguf"
+        );
+        assert_eq!(m.bytes, 108_664_384);
+        assert_eq!(
+            m.sha256,
+            "8bb6dbb3de10c94f2b413e83e0219f6a7c4a86e3a9be3074e2b46e17b9770028"
+        );
+        assert_eq!(m.licence, "OpenMDW-1.1");
+        for needed in ["NVIDIA", "handy-computer", "OpenMDW-1.1"] {
+            assert!(
+                m.attribution.contains(needed),
+                "{needed:?}: {}",
+                m.attribution
+            );
+        }
+        // No engine runs on it, so it names none a picker could offer.
+        assert!(m.engine.is_empty(), "{:?}", m.engine);
+    }
+
+    #[test]
+    fn whisper_large_v3_turbo_is_pinned_to_its_published_file() {
+        let m = find("whisper-large-v3-turbo").expect("in the catalogue");
+        assert_eq!(*m, WHISPER_LARGE_V3_TURBO);
+        assert_eq!(m.engine, "whisper-large-v3-turbo");
+        assert_eq!(m.family, Family::Whisper);
+        assert_eq!(m.file, "whisper-large-v3-turbo-Q8_0.gguf");
+        assert_eq!(
+            m.url,
+            "https://huggingface.co/handy-computer/whisper-large-v3-turbo-gguf/resolve/main/whisper-large-v3-turbo-Q8_0.gguf"
+        );
+        assert_eq!(m.bytes, 886_381_728);
+        assert_eq!(
+            m.sha256,
+            "257aa7ec9121c22c167d5e2c49e3e76b4ba0e6e27ebc13074eba0a80f8190220"
+        );
+        assert_eq!(m.licence, "MIT");
+        for needed in ["OpenAI", "handy-computer", "MIT"] {
+            assert!(
+                m.attribution.contains(needed),
+                "{needed:?}: {}",
+                m.attribution
+            );
+        }
+        // Its own list: Whisper's 99 and Cantonese.
+        assert_eq!(m.languages.len(), 100);
+        assert_eq!(m.language_for("ja-JP"), Some("ja"));
+        assert_eq!(m.language_for("yue"), Some("yue"));
+        assert_eq!(m.language_for("en-GB"), Some("en"));
+    }
+
+    #[test]
+    fn whisper_medium_is_no_longer_offered_and_turbo_takes_its_place() {
+        assert_eq!(find("whisper-medium"), None);
+        assert!(catalogue().iter().all(|m| m.engine != "whisper-medium"));
+        let r = replaced("whisper-medium").expect("medium is a replaced model");
+        assert_eq!(r.old, WHISPER_MEDIUM);
+        assert_eq!(r.by, WHISPER_LARGE_V3_TURBO);
+        // Every replacement is one the catalogue offers, and no replaced
+        // model is.
+        for r in REPLACED {
+            assert_eq!(find(r.by.id), Some(&r.by), "{}", r.by.id);
+            assert_eq!(find(r.old.id), None, "{}", r.old.id);
+        }
+        assert_eq!(replaced("whisper-medium.en"), None);
+    }
+
+    /// [`REPLACED`]'s one entry with sizes of a few kB, so a test's files
+    /// are small, and the store they live in.
+    pub(crate) fn small_replaced(name: &str) -> (&'static [Replaced], Store, PathBuf) {
+        let table = Box::leak(Box::new([Replaced {
+            old: ModelSpec {
+                bytes: 4096,
+                ..WHISPER_MEDIUM
+            },
+            by: ModelSpec {
+                bytes: 4096,
+                ..WHISPER_LARGE_V3_TURBO
+            },
+        }]));
+        let (store, dir) = temp_store(name);
+        fs::create_dir_all(&dir).unwrap();
+        (table, store, dir)
+    }
+
+    /// Put `spec`'s whole file in `store`, at its (small) size.
+    fn place(store: &Store, spec: &ModelSpec) {
+        fs::write(store.path_for(spec), vec![0u8; spec.bytes as usize]).unwrap();
+    }
+
+    #[test]
+    fn a_replaced_engine_keeps_running_until_its_replacement_is_downloaded() {
+        let (table, store, dir) = small_replaced("replaced-runs");
+        let (old, by) = (&table[0].old, &table[0].by);
+        let engine = |id| current_engine_among(id, &store, table);
+        // Nothing on disk: the replacement, which needs its download.
+        assert_eq!(engine("whisper-medium"), "whisper-large-v3-turbo");
+        assert_eq!(kept_replaced_among("whisper-medium", &store, table), None);
+        // Only part of the old file: it cannot run, so the replacement.
+        fs::write(dir.join(format!("{}.part", old.file)), b"part").unwrap();
+        assert_eq!(engine("whisper-medium"), "whisper-large-v3-turbo");
+        assert_eq!(kept_replaced_among("whisper-medium", &store, table), None);
+        // The old file whole and no replacement: the old one keeps running.
+        place(&store, old);
+        assert_eq!(engine("whisper-medium"), "whisper-medium");
+        assert_eq!(
+            kept_replaced_among("whisper-medium", &store, table),
+            Some(old)
+        );
+        // The replacement downloaded: the same stored id runs it.
+        place(&store, by);
+        assert_eq!(engine("whisper-medium"), "whisper-large-v3-turbo");
+        // Anything else reads as itself, and never as a hidden engine.
+        assert_eq!(engine("whisper-medium.en"), "whisper-medium.en");
+        assert_eq!(engine("apple-speech"), "apple-speech");
+        assert_eq!(engine(""), "");
+        assert_eq!(
+            kept_replaced_among("whisper-medium.en", &store, table),
+            None
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_a_transcription_model_is_one_an_engine_runs_on() {
+        assert_eq!(PARAKEET_TDT_V3.purpose(), Purpose::Transcription);
+        assert_eq!(WHISPER_LARGE_V3_TURBO.purpose(), Purpose::Transcription);
+        assert_eq!(NEMOTRON_DIARIZATION.purpose(), Purpose::SpeakerSeparation);
+    }
+
+    #[test]
+    fn a_separation_model_downloads_and_verifies_like_any_other() {
+        let body = test_body();
+        let server = serve(body.clone(), true, |_| None);
+        let (store, dir) = temp_store("separation");
+        let sha256: &'static str = Box::leak(hex(&Sha256::digest(&body)).into_boxed_str());
+        let spec = ModelSpec {
+            bytes: body.len() as u64,
+            sha256,
+            ..NEMOTRON_DIARIZATION
+        };
+        let cancel = AtomicBool::new(false);
+        let path =
+            download_from(&spec, &store, &server.url, quick(), &mut |_| {}, &cancel).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), body);
+        assert!(matches!(store.status(&spec), ModelStatus::Installed(_)));
+        store.remove(&spec).unwrap();
+        assert_eq!(store.status(&spec), ModelStatus::Absent);
+        // And one with the wrong hash is not kept.
+        let wrong = dir.join("wrong.gguf");
+        fs::write(&wrong, b"not the model").unwrap();
+        let err = store.import(&NEMOTRON_DIARIZATION, &wrong).unwrap_err();
+        assert!(err.to_string().contains("checksum"), "{err}");
+        assert_eq!(store.status(&NEMOTRON_DIARIZATION), ModelStatus::Absent);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn warming_a_separation_model_does_not_look_for_an_engine() {
+        // Not in the shared store in a test: the error must be about the
+        // file, never "no engine called ...".
+        let spec = ModelSpec {
+            file: "macalla-test-never-installed.gguf",
+            ..NEMOTRON_DIARIZATION
+        };
+        let err = warm(&spec).unwrap_err().to_string();
+        assert!(!err.contains("no engine"), "{err}");
     }
 
     use std::io::{BufRead, BufReader};
